@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
@@ -206,37 +206,45 @@ pub fn connect_or_start(paths: &Paths) -> Result<Link, String> {
     Err(format!("the thinktank daemon did not come up ({last}); see {}", paths.log.display()))
 }
 
-/// A client's persistent link, reconnecting (and restarting the daemon) once
-/// if the daemon went away between calls.
+/// A client's links to the daemon: a small pool, so parallel tool calls
+/// from one MCP client run in parallel. A broken link is dropped and the
+/// call retried once on a fresh one (restarting the daemon if needed).
 pub struct Client {
     paths: Paths,
-    link: Option<Link>,
-    ident: Ident,
+    links: Mutex<Vec<Link>>,
+    ident: Mutex<Ident>,
 }
 
 impl Client {
     pub fn new(paths: Paths) -> Self {
-        Client { paths, link: None, ident: Ident::default() }
+        Client { paths, links: Mutex::new(Vec::new()), ident: Mutex::new(Ident::default()) }
     }
 
-    pub fn set_ident(&mut self, ident: Ident) {
-        self.ident = ident;
-        if let Some(l) = self.link.as_mut() {
-            let _ = l.request(&json!({ "op": "ident", "ident": self.ident }));
+    pub fn set_ident(&self, ident: Ident) {
+        *self.ident.lock().unwrap_or_else(|p| p.into_inner()) = ident.clone();
+        let mut links = self.links.lock().unwrap_or_else(|p| p.into_inner());
+        links.retain_mut(|l| l.request(&json!({ "op": "ident", "ident": ident })).is_ok());
+    }
+
+    fn take(&self) -> Result<Link, String> {
+        if let Some(l) = self.links.lock().unwrap_or_else(|p| p.into_inner()).pop() {
+            return Ok(l);
         }
+        let mut l = connect_or_start(&self.paths)?;
+        let ident = self.ident.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        l.request(&json!({ "op": "ident", "ident": ident })).map_err(|e| e.to_string())?;
+        Ok(l)
     }
 
-    fn send(&mut self, msg: &Value) -> Result<Value, String> {
+    fn send(&self, msg: &Value) -> Result<Value, String> {
         for attempt in 0..2 {
-            if self.link.is_none() {
-                let mut l = connect_or_start(&self.paths)?;
-                l.request(&json!({ "op": "ident", "ident": self.ident })).map_err(|e| e.to_string())?;
-                self.link = Some(l);
-            }
-            match self.link.as_mut().expect("link").request(msg) {
-                Ok(v) => return Ok(v),
+            let mut l = self.take()?;
+            match l.request(msg) {
+                Ok(v) => {
+                    self.links.lock().unwrap_or_else(|p| p.into_inner()).push(l);
+                    return Ok(v);
+                }
                 Err(e) => {
-                    self.link = None;
                     if attempt == 1 {
                         return Err(format!("lost the thinktank daemon: {e}"));
                     }
@@ -248,21 +256,17 @@ impl Client {
 
     /// Make sure a daemon is up (called right after initialize, so the
     /// first tool call finds the model already loading).
-    pub fn warm(&mut self) {
+    pub fn warm(&self) {
         let _ = self.send(&json!({ "op": "warm" }));
     }
 
-    pub fn call(&mut self, tool: &str, args: &Value) -> Result<String, String> {
+    pub fn call(&self, tool: &str, args: &Value) -> Result<String, String> {
         let v = self.send(&json!({ "op": "call", "tool": tool, "args": args }))?;
         if v["ok"] == json!(true) {
             Ok(v["text"].as_str().unwrap_or("").to_string())
         } else {
             Err(v["error"].as_str().unwrap_or("daemon error").to_string())
         }
-    }
-
-    pub fn raw(&mut self, msg: &Value) -> Result<Value, String> {
-        self.send(msg)
     }
 }
 

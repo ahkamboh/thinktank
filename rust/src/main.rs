@@ -45,6 +45,8 @@ usage: thinktank <command>
                        ranked ids and scores as JSON (parity diagnostics)
   debug-rank <queries.json> <out.json> [--space s]
                        the same for a list of queries, plus FTS-only rows
+  model [minilm|leaf]  show or set the model searches use (tt_meta.embed_primary);
+                       running daemons pick it up on their next call
   tune [--sample n]    compare similarity distributions of the two models and
                        derive the new model's thresholds by quantile matching
   version
@@ -97,6 +99,7 @@ fn main() {
         Some("debug-rank") => debug_rank(&paths, &args[1..]),
         Some("debug-text") => debug_text(&args[1..]),
         Some("tune") => tune(&paths, &args[1..]),
+        Some("model") => model_cmd(&paths, &args[1..]),
         Some("version") | Some("--version") | Some("-V") => {
             println!("thinktank {}", mcp::SERVER_VERSION);
             0
@@ -109,16 +112,21 @@ fn main() {
     std::process::exit(code);
 }
 
-/// The MCP stdio loop. Protocol messages are answered here; tool calls go
-/// to the daemon.
+/// The MCP stdio loop. Protocol messages are answered here; each tool call
+/// goes to the daemon on its own thread, so parallel calls overlap.
 fn serve(paths: Paths) -> i32 {
-    let tools = mcp::tools();
-    let tool_list: Vec<Value> = tools.as_array().cloned().unwrap_or_default();
-    let mut client = Client::new(paths);
+    use std::sync::{Arc, Mutex};
+    let tools = Arc::new(mcp::tools());
+    let client = Arc::new(Client::new(paths));
+    let out = Arc::new(Mutex::new(std::io::stdout()));
+    let write = |out: &Mutex<std::io::Stdout>, v: &Value| -> bool {
+        let mut o = out.lock().unwrap_or_else(|p| p.into_inner());
+        writeln!(o, "{v}").and_then(|_| o.flush()).is_ok()
+    };
     let stdin = std::io::stdin();
-    let mut out = std::io::stdout().lock();
     eprintln!("[thinktank] MCP server ready on stdio.");
     let mut warmed = false;
+    let mut workers = Vec::new();
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
         if line.trim().is_empty() {
@@ -131,34 +139,46 @@ fn serve(paths: Paths) -> i32 {
                 continue;
             }
         };
-        let Some(method) = msg["method"].as_str() else { continue };
+        let Some(method) = msg["method"].as_str().map(str::to_string) else { continue };
         let id = msg.get("id").cloned();
+        let has_id = id.is_some();
         let reply = |result: Value| json!({ "result": result, "jsonrpc": "2.0", "id": id });
-        let response = match method {
+        let response = match method.as_str() {
             "initialize" => {
                 client.set_ident(mcp::identify(&msg["params"]["clientInfo"]));
                 Some(reply(mcp::initialize_result(&msg["params"])))
             }
             "ping" => Some(reply(json!({}))),
-            "tools/list" => Some(reply(json!({ "tools": tools }))),
+            "tools/list" => Some(reply(json!({ "tools": *tools }))),
             "tools/call" => {
-                let name = msg["params"]["name"].as_str().unwrap_or("");
-                let result = match tool_list.iter().find(|t| t["name"] == name) {
-                    None => mcp::text_result(&format!("MCP error -32602: Tool {name} not found"), true),
-                    Some(t) => match mcp::validate(t, msg["params"].get("arguments")) {
-                        Err(e) => mcp::text_result(&e, true),
-                        Ok(args) => match client.call(name, &args) {
-                            Ok(text) => mcp::text_result(&text, false),
+                let (client, tools, out, msg) = (client.clone(), tools.clone(), out.clone(), msg.clone());
+                workers.push(std::thread::spawn(move || {
+                    let name = msg["params"]["name"].as_str().unwrap_or("");
+                    let tool = tools.as_array().and_then(|a| a.iter().find(|t| t["name"] == name));
+                    let result = match tool {
+                        None => mcp::text_result(&format!("MCP error -32602: Tool {name} not found"), true),
+                        Some(t) => match mcp::validate(t, msg["params"].get("arguments")) {
                             Err(e) => mcp::text_result(&e, true),
+                            Ok(args) => match client.call(name, &args) {
+                                Ok(text) => mcp::text_result(&text, false),
+                                Err(e) => mcp::text_result(&e, true),
+                            },
                         },
-                    },
-                };
-                Some(reply(result))
+                    };
+                    if msg.get("id").is_some() {
+                        let v = json!({ "result": result, "jsonrpc": "2.0", "id": msg["id"] });
+                        let mut o = out.lock().unwrap_or_else(|p| p.into_inner());
+                        let _ = writeln!(o, "{v}").and_then(|_| o.flush());
+                    }
+                }));
+                workers.retain(|w| !w.is_finished());
+                None
             }
             m if m.starts_with("notifications/") => {
                 if m == "notifications/initialized" && !warmed {
                     warmed = true;
-                    client.warm();
+                    let c = client.clone();
+                    std::thread::spawn(move || c.warm());
                 }
                 None
             }
@@ -166,11 +186,15 @@ fn serve(paths: Paths) -> i32 {
                 json!({ "jsonrpc": "2.0", "id": i, "error": { "code": -32601, "message": "Method not found" } })
             }),
         };
-        if let (Some(r), Some(_)) = (response, msg.get("id")) {
-            if writeln!(out, "{r}").and_then(|_| out.flush()).is_err() {
+        if let (Some(r), true) = (response, has_id) {
+            if !write(&out, &r) {
                 break;
             }
         }
+    }
+    // stdin closed: let calls in flight finish and answer.
+    for w in workers {
+        let _ = w.join();
     }
     0
 }
@@ -200,7 +224,7 @@ fn call_cmd(paths: &Paths, args: &[String]) -> i32 {
             return 2;
         }
     };
-    let mut client = Client::new(paths.clone());
+    let client = Client::new(paths.clone());
     client.set_ident(mcp::identify(&json!({ "name": "thinktank-cli", "version": mcp::SERVER_VERSION })));
     match client.call(tool, &args) {
         Ok(text) => {
@@ -555,4 +579,48 @@ fn tune(paths: &Paths, args: &[String]) -> i32 {
     });
     println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
     0
+}
+
+fn model_cmd(paths: &Paths, args: &[String]) -> i32 {
+    let brain = match daemon::open_brain(paths) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    match args.first().map(String::as_str) {
+        None => {
+            let (mv, lv) = {
+                let s = brain.store();
+                (s.count_vectors(Space::MiniLm).unwrap_or(0), s.count_vectors(Space::Leaf).unwrap_or(0))
+            };
+            println!(
+                "search model: {}\nminilm vectors: {mv}\nleaf vectors: {lv}\nleaf installed: {}",
+                brain.primary().name(),
+                brain.leaf_available()
+            );
+            0
+        }
+        Some(m @ ("minilm" | "leaf")) => {
+            if m == "leaf" && !brain.leaf_available() {
+                eprintln!("the leaf model is not installed under {}", brain.leaf_dir.display());
+                return 1;
+            }
+            match ledger::meta_set(&brain.store().conn, "embed_primary", m) {
+                Ok(()) => {
+                    println!("searches now use {m}");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    1
+                }
+            }
+        }
+        Some(other) => {
+            eprintln!("unknown model {other}; use minilm or leaf");
+            2
+        }
+    }
 }
