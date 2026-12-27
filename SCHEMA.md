@@ -35,7 +35,7 @@ Keys: `schema_version` (`2`), `embed_primary` (the model used for search: `minil
 ```sql
 CREATE VIRTUAL TABLE IF NOT EXISTS memories_vec2 USING vec0(embedding float[768]);
 ```
-rowid = `memories.id`. Filled on every save and backfilled in the background for rows that lack a vector (for example rows v1.0.0 wrote). The model in it is named in `tt_meta.vec2_model`. `memories_vec` stays as it is until v1.1 also reads `memories_vec2`, so going back costs nothing.
+rowid = `memories.id`. Filled on every save while the model is installed. Rows that lack a vector (for example rows v1.0.0 wrote) are backfilled in the background, but only when the new model is the search model (`embed_primary = leaf`) or `tt_meta.vec2_backfill = 1`, because a full backfill is about 10 minutes of one core. `thinktank backfill --space leaf` does it in the foreground. The model in it is named in `tt_meta.vec2_model`. `memories_vec` stays as it is until v1.1 also reads `memories_vec2`, so going back costs nothing.
 
 **The model, exactly** (v1.1 must reproduce these vectors):
 - `MongoDB/mdbr-leaf-ir` at revision `4262131b32c3182bd06e67e92ae69d7bd66e0c5c`, Apache-2.0, from Hugging Face, stored in `~/.thinktank/models/MongoDB/mdbr-leaf-ir/`. SHA-256 of the files: `model.safetensors` 82691b5531ec8323546aa2246f8a5de073aff3bd0d7d98bec0619d2e51ee1297, `onnx/model.onnx` 9546f40fdbf194103951b7dd3bbf82a14489cab8cc55e9540c13f1dce957573f, `onnx/model.onnx_data` c509bc3c7759c3d851cf610b02b47908e5456f334c19743fa74b1a4cee8fdc27, `2_Dense/model.safetensors` b3e7c0e1ef65e39a5ef1ca3bc5e4aef5feafb6e204bd161503145ed062f12c69.

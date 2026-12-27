@@ -655,7 +655,12 @@ pub fn backfill_step(brain: &Brain, n: i64) -> usize {
     if brain.compat_v1() || brain.primary() == Space::MiniLm {
         spaces.push(Space::MiniLm);
     }
-    if brain.leaf_available() && brain.forced != Some(Space::MiniLm) {
+    // The new model's backfill is real CPU (18k rows is about 10 minutes of
+    // a core), so it runs only when that model is the search model or
+    // tt_meta.vec2_backfill = 1, never just because the files are installed.
+    let wanted = brain.primary() == Space::Leaf
+        || ledger::meta_get(&brain.store().conn, "vec2_backfill").as_deref() == Some("1");
+    if wanted && brain.leaf_available() && brain.forced != Some(Space::MiniLm) {
         spaces.push(Space::Leaf);
     }
     for space in spaces {
