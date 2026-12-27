@@ -37,6 +37,9 @@ pos = [a for i, a in enumerate(args) if a != "--out" and (i == 0 or args[i - 1] 
 REPO, BASE, QFILES = pos[0], pos[1], pos[2:]
 HERE = os.path.dirname(os.path.abspath(__file__))
 RUST = os.environ.get("THINKTANK_BIN") or os.path.realpath(os.path.join(HERE, "..", "bin", "thinktank"))
+# BENCH_OLD_BIN adds old-minilm and old-leaf: another v2 build in the same run,
+# so a before/after comparison sees the same machine load.
+OLD = os.environ.get("BENCH_OLD_BIN")
 NODE = "/opt/homebrew/bin/node"
 NODE_CLI = os.path.join(REPO, "packages/cli/dist/cli.js")
 LIVE = os.path.realpath(os.path.expanduser("~/.thinktank/thinktank.db"))
@@ -49,6 +52,10 @@ for f in QFILES:
             QUERIES.append({"q": q["q"], "project": q.get("project")})
 N = int(os.environ.get("BENCH_N", "100"))  # smaller only for a smoke test
 SESSIONS = int(os.environ.get("BENCH_SESSIONS", "10"))
+# BENCH_EDITIONS=rust-minilm,rust-leaf skips Node (100 Node sessions need about 40 GB).
+EDITIONS = os.environ.get("BENCH_EDITIONS", "node,rust-minilm,rust-leaf").split(",")
+# BENCH_LOAD=10,50,100 runs the concurrent phase at each size.
+LOADS = [int(x) for x in os.environ.get("BENCH_LOAD", str(SESSIONS)).split(",") if x.strip()]
 IDLE_S = float(os.environ.get("BENCH_IDLE_S", "30"))
 assert len(QUERIES) >= N, f"need {N} distinct queries, have {len(QUERIES)}"
 QUERIES = QUERIES[:N]
@@ -97,7 +104,8 @@ def cpu_s(pids):
 class Edition:
     def __init__(self, name, cmd, db, extra):
         self.name, self.cmd, self.db, self.extra = name, cmd, db, extra
-        self.rust = cmd[0] == RUST
+        self.rust = cmd[0] in (RUST, OLD)
+        self.bin = cmd[0]
 
     def env(self):
         env = {k: v for k, v in os.environ.items() if k in ("HOME", "PATH", "TMPDIR")}
@@ -109,7 +117,7 @@ class Edition:
     def daemon_pid(self):
         if not self.rust:
             return None
-        r = subprocess.run([RUST, "status"], env=self.env(), capture_output=True, text=True)
+        r = subprocess.run([self.bin, "status"], env=self.env(), capture_output=True, text=True)
         try:
             return json.loads(r.stdout).get("pid")
         except ValueError:
@@ -117,7 +125,7 @@ class Edition:
 
     def stop_daemon(self):
         if self.rust:
-            subprocess.run([RUST, "stop"], env=self.env(), capture_output=True)
+            subprocess.run([self.bin, "stop"], env=self.env(), capture_output=True)
             for _ in range(50):
                 if self.daemon_pid() is None:
                     return
@@ -183,7 +191,11 @@ def main():
         ("node", [NODE, "--no-warnings=ExperimentalWarning", NODE_CLI, "serve"], {}),
         ("rust-minilm", [RUST, "serve"], {"THINKTANK_EMBED": "minilm"}),
         ("rust-leaf", [RUST, "serve"], {"THINKTANK_EMBED": "leaf"}),
+        ("old-minilm", [OLD or "", "serve"], {"THINKTANK_EMBED": "minilm"}),
+        ("old-leaf", [OLD or "", "serve"], {"THINKTANK_EMBED": "leaf"}),
     ):
+        if name not in EDITIONS:
+            continue
         d = os.path.join(OUTDIR, name)
         if os.path.exists(d):
             shutil.rmtree(d)
@@ -270,9 +282,9 @@ def main():
     for s in sess.values():
         s.close()
 
-    # Load: SESSIONS sessions (10), 20 searches each at once, one edition at a time.
-    for e in eds:
-        ss = [Session(e) for _ in range(SESSIONS)]
+    # Load: n sessions at once (each size in LOADS), 20 searches each, one edition at a time.
+    for e, n_sessions in [(e, n) for e in eds for n in LOADS]:
+        ss = [Session(e) for _ in range(n_sessions)]
         for s in ss:
             s.call("memory_search", sargs(QUERIES[0]))
         allp = [s.p.pid for s in ss] + [e.daemon_pid()]
@@ -304,12 +316,16 @@ def main():
         used = cpu_s(allp) - c0
         stop.set()
         th.join()
-        R[e.name]["load_sessions"] = {"sessions": SESSIONS,
+        row = {"sessions": n_sessions,
             "search_ms": summary(lats), "searches_per_s": round(len(lats) / wall, 1),
             "ram_mb_peak": max(peak), "ram_mb_end": rss_mb(allp),
+            "daemon_rss_mb_end": rss_mb([p for p in [e.daemon_pid()] if p]) if e.rust else None,
             "cpu_pct_busy": round(used / wall * 100, 1), "cpu_ms_per_search": round(used * 1000 / len(lats), 1),
             "load_1min": load()[0],
         }
+        R[e.name].setdefault("load_by_sessions", {})[str(n_sessions)] = row
+        if n_sessions == LOADS[0]:
+            R[e.name]["load_sessions"] = row
         for s in ss:
             s.close()
         e.stop_daemon()

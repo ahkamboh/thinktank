@@ -274,6 +274,7 @@ fn decision_mini(d: &Item, flags: &HashMap<String, Vec<&'static str>>, now: i64,
     json!({
         "id": d.short,
         "short": clip(&d.title, 40),
+        "title": clip(&d.title, 80),
         "status": d.status,
         "owner": d.owner,
         "release": d.release,

@@ -47,7 +47,35 @@ v2 with MiniLM returns the same results as v1, because it reads the same vectors
 
 ## Why MiniLM is the default
 
-The rule was the least RAM at a search quality no worse than today's. MiniLM gives today's quality exactly. The leaf model ranks better on hand-labeled queries, but it drops 2 of the 50 auto-generated queries out of the top 5. It also needs 42% more RAM idle and 30% more with 10 sessions busy, takes 1.8x as long per search and uses 2.9x the CPU per search. Its vectors are twice as wide, and sqlite-vec scans them by brute force. An in-memory vector index in the daemon (about 56 MB for 18k rows) is the next step there. Until then `thinktank model leaf` turns it on for anyone who wants the better ranking.
+The rule was the least RAM at a search quality no worse than today's. MiniLM gives today's quality exactly. The leaf model ranks better on hand-labeled queries, but it drops 2 of the 50 auto-generated queries out of the top 5. It also needs 42% more RAM idle and 30% more with 10 sessions busy, takes 1.8x as long per search and uses 2.9x the CPU per search. Its vectors are twice as wide, and sqlite-vec scans them by brute force.
+
+With the in-memory index (next section) speed is no longer the difference: leaf searches take 13.6 ms at p50 against MiniLM's 12.1, with about the same CPU per search. What is left is memory. The leaf index is 11 MB larger, and the daemon keeps both models loaded (MiniLM vectors are still written for v1), which measured about 95 MB more RAM idle. MiniLM stays the default until that trade is decided; `thinktank model leaf` turns leaf on.
+
+## Search speed-ups (28 Dec 2026)
+
+Five changes to the daemon's search path, measured with both builds in the same run (`BENCH_OLD_BIN`), so the machine's load fell on each alike. It was heavy: the 1-minute load average ran from 19 to 80, so the concurrent rows compare best through CPU per search.
+
+1. **An in-memory vector index** of the active memories for the search model: 10.9 MB for MiniLM and 21.9 MB for leaf at 7,118 active rows. It sums each distance in exactly the order and rounding sqlite-vec's build uses (its NEON loop: 16 partial sums with fused multiply-add, then a fixed tree of adds), 4 rows at a time with SIMD, and breaks ties as sqlite-vec does (earlier chunk, then later offset). A self-check against `vec_distance_l2` keeps it off if the arithmetic ever differs. It loads from sqlite-vec's chunk tables in about 100 ms (MiniLM) or 230 ms (leaf), and stays in step with every writer, the Node edition included.
+2. **Project-first scan:** blocks with no row in the project are skipped before any distance is computed.
+3. **A hot-row cache** (512 rows) and cached prepared statements. Both caches are cleared only when the memories change, which a small fingerprint (count, max id, max `updated_at`) tells cheaply with the new `idx_memories_updated`. Before that, every presence write on a tool call re-synced the index, about 4 ms a search.
+4. **An LRU of query embeddings** keyed by the model and the query as the tokenizer sees it (both models lowercase, and runs of whitespace make the same tokens).
+5. **Parallel searches:** the vector scan no longer needs a SQLite connection, so the 8 read connections only serve FTS and row reads.
+
+| | MiniLM before | MiniLM after | leaf before | leaf after |
+|---|---|---|---|---|
+| `memory_search`, 1 session, p50 / p95 | 21.4 / 31.3 ms | **12.1 / 17.3 ms** | 36.1 / 60.0 ms | **13.6 / 19.6 ms** |
+| 10 sessions at once: searches/s, p50 | 56/s, 158 ms | **357/s, 27 ms** | 38/s, 252 ms | **368/s, 25 ms** |
+| 50 sessions at once: searches/s, p50 | 79/s, 579 ms | **323/s, 136 ms** | 37/s, 1,323 ms | **289/s, 144 ms** |
+| 100 sessions at once: searches/s, p50 / p95 | 83/s, 1,168 / 1,687 ms | **377/s, 253 / 369 ms** | 34/s, 2,862 / 4,200 ms | **270/s, 316 / 717 ms** |
+| CPU per search, 10 / 50 / 100 sessions | 39 / 56 / 67 ms | **10 / 17 / 12 ms** | 144 / 153 / 165 ms | **9 / 11 / 11 ms** |
+| `memory_resume`, `memory_save` p50 | 9.0, 15.7 ms | 8.4, 15.1 ms | 8.4, 26.9 ms | 8.6, 27.2 ms |
+| First search after a start, p50 (MiniLM, 15 interleaved starts) | 74 ms | **67 ms** | | |
+
+Where one warm MiniLM search now goes (`THINKTANK_PROFILE=1`, one session): query embedding 3.4 ms (0 on a cache hit), vector scan 0.5 ms, FTS 3.0 ms, rows and scoring 0.5 ms.
+
+Memory: the index is 10.9 MB (MiniLM) or 21.9 MB (leaf); the row cache, the query cache and one more connection add a few MB. Under 100 concurrent sessions the daemon's resident size was 33 MB higher with MiniLM and 23 MB higher with leaf, and 48 MB higher at worst (MiniLM, 50 sessions). The idle readings from this run are not usable: the Mac was under memory pressure, so resident sizes were compressed.
+
+Results don't change. `thinktank debug-index` compares the index with sqlite-vec for 100 real queries, globally and in up to 25 project scopes, at k = 1, 20 and 80: 7,800 of 7,800 identical (ids, order and distances) for each model. `parity/index_ab.py` runs the same 100 queries through `memory_search` on both builds: 100 of 100 identical for each model, and search quality is unchanged (MiniLM MRR 0.645, leaf 0.684 on that set). Parity with v1 stays identical.
 
 ## 500 agents on one daemon (parity/load_test.py)
 

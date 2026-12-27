@@ -20,25 +20,47 @@ use std::sync::{Arc, Mutex, OnceLock};
 pub const RESUME_MIN_SCOPED: usize = 5;
 pub const SEARCH_MIN_SCOPED: usize = 3;
 
-/// Small LRU of query embeddings (agents repeat the same searches).
+/// LRU of query embeddings (agents repeat the same searches), keyed by the
+/// model and the query as the tokenizer sees it: both models lowercase, and
+/// runs of spaces, tabs and newlines make the same tokens as one space.
 struct QCache {
-    map: HashMap<(Space, String), Vec<f32>>,
-    order: VecDeque<(Space, String)>,
+    map: HashMap<(Space, String), (Vec<f32>, u64)>,
+    order: VecDeque<((Space, String), u64)>,
+    tick: u64,
 }
 
 impl QCache {
-    const CAP: usize = 512;
-    fn get(&mut self, k: &(Space, String)) -> Option<Vec<f32>> {
-        self.map.get(k).cloned()
+    const CAP: usize = 1024;
+
+    fn key(space: Space, text: &str) -> (Space, String) {
+        let t: Vec<&str> = text.split([' ', '\t', '\n', '\r']).filter(|w| !w.is_empty()).collect();
+        (space, t.join(" ").to_lowercase())
     }
+
+    fn get(&mut self, k: &(Space, String)) -> Option<Vec<f32>> {
+        self.tick += 1;
+        let tick = self.tick;
+        let (v, t) = self.map.get_mut(k)?;
+        *t = tick;
+        self.order.push_back((k.clone(), tick));
+        Some(v.clone())
+    }
+
     fn put(&mut self, k: (Space, String), v: Vec<f32>) {
-        if self.map.len() >= Self::CAP {
-            if let Some(old) = self.order.pop_front() {
+        self.tick += 1;
+        self.order.push_back((k.clone(), self.tick));
+        self.map.insert(k, (v, self.tick));
+        // Evict least recently used: skip queue entries a later use made stale.
+        while self.map.len() > Self::CAP {
+            let Some((old, t)) = self.order.pop_front() else { break };
+            if self.map.get(&old).is_some_and(|(_, last)| *last == t) {
                 self.map.remove(&old);
             }
         }
-        self.order.push_back(k.clone());
-        self.map.insert(k, v);
+        if self.order.len() > Self::CAP * 8 {
+            let live: Vec<((Space, String), u64)> = self.order.drain(..).filter(|(k, t)| self.map.get(k).is_some_and(|(_, last)| last == t)).collect();
+            self.order.extend(live);
+        }
     }
 }
 
@@ -56,16 +78,23 @@ pub struct Brain {
     qcache: Mutex<QCache>,
     /// THINKTANK_EMBED=minilm|leaf pins the search space (parity tests).
     pub forced: Option<Space>,
+    /// The vector index and row cache the read connections share (daemon only).
+    accel: Option<Arc<crate::vindex::Accel>>,
 }
 
 impl Brain {
-    pub fn new(store: Store, readers: Vec<Store>, minilm_dir: PathBuf, leaf_dir: PathBuf) -> Self {
+    pub fn new(store: Store, mut readers: Vec<Store>, minilm_dir: PathBuf, leaf_dir: PathBuf) -> Self {
         let forced = match std::env::var("THINKTANK_EMBED").ok().as_deref() {
             Some("minilm") => Some(Space::MiniLm),
             Some("leaf") => Some(Space::Leaf),
             _ => None,
         };
+        let accel = (!readers.is_empty()).then(|| crate::vindex::Accel::new(store.db_path.clone(), store.alias_path().to_path_buf()));
+        for r in &mut readers {
+            r.accel = accel.clone();
+        }
         Self {
+            accel,
             store: Mutex::new(store),
             readers: readers.into_iter().map(Mutex::new).collect(),
             next_reader: std::sync::atomic::AtomicUsize::new(0),
@@ -73,7 +102,7 @@ impl Brain {
             leaf_dir,
             minilm: OnceLock::new(),
             leaf: OnceLock::new(),
-            qcache: Mutex::new(QCache { map: HashMap::new(), order: VecDeque::new() }),
+            qcache: Mutex::new(QCache { map: HashMap::new(), order: VecDeque::new(), tick: 0 }),
             forced,
         }
     }
@@ -137,8 +166,12 @@ impl Brain {
         ledger::meta_get(&self.store().conn, "compat_v1").as_deref() != Some("0")
     }
 
+    pub fn accel(&self) -> Option<&Arc<crate::vindex::Accel>> {
+        self.accel.as_ref()
+    }
+
     pub fn embed_query(&self, space: Space, text: &str) -> Res<Vec<f32>> {
-        let key = (space, text.to_string());
+        let key = QCache::key(space, text);
         if let Some(v) = self.qcache.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
             return Ok(v);
         }

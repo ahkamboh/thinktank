@@ -135,6 +135,7 @@ Only the user's own words count as approvals: relayed messages are kept as a tea
 | `THINKTANK_IDLE_EXIT_SECS` | `1800` | How long the daemon waits with no sessions before it exits. |
 | `THINKTANK_HOOK_BUDGET` | `500` | Tokens the SessionStart hook may inject. |
 | `THINKTANK_PORTABLE_MATH` | unset | `1` uses the pure-Rust maths path on macOS instead of Accelerate. |
+| `THINKTANK_INDEX` | unset | `0` turns off the daemon's in-memory vector index and row cache, so searches go through sqlite-vec as before. |
 
 The search model is stored in the database: `thinktank model` shows it, and `thinktank model leaf` or `thinktank model minilm` changes it for every session. Before switching to `leaf`, run `thinktank backfill --space leaf` once to embed the existing memories with it. Saves keep filling the MiniLM index either way, so v1 keeps working on rows v2 wrote.
 
