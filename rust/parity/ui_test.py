@@ -85,6 +85,30 @@ for op, (args, keys) in shapes.items():
     timings[op] = round((time.perf_counter() - t0) * 1000, 1)
     ok = r.get("ok") and all(k in r.get("data", {}) for k in keys)
     check(f"{op} answers", ok, r)
+
+# ui.approvals: lanes picked by status, an areas filter, and each item's status date.
+ALL = ["suggested", "approved", "declined", "superseded", "building", "in_release", "live", "verified", "parked"]
+d = ui.req("ui.approvals", per_status=50)["data"]
+check("approvals keeps its four lanes by default", sorted(d["lanes"]) == sorted(["suggested", "approved", "building", "in_release"]), list(d["lanes"]))
+r = ui.req("ui.approvals", statuses=["verified", "live"], per_status=50)
+lv = r.get("data", {}).get("lanes", {})
+done = [x for s in lv for x in lv[s]]
+check("approvals lists live and verified lanes", r.get("ok") and list(lv) == ["live", "verified"] and all(x["status"] == s for s in lv for x in lv[s]), r)
+check("lane items carry release and status date", all("release" in x and isinstance(x.get("status_ms"), int) for x in done + [x for s in d["lanes"] for x in d["lanes"][s]]), done[:2])
+con = sqlite3.connect(DB)
+areas = [a for (a,) in con.execute("SELECT area FROM items WHERE kind = 'decision' AND area IS NOT NULL GROUP BY area ORDER BY COUNT(*) DESC LIMIT 2")]
+want = dict(con.execute(f"SELECT status, COUNT(*) FROM items WHERE kind = 'decision' AND area IN ({','.join('?' * len(areas))}) GROUP BY status", areas)) if areas else {}
+con.close()
+if areas:
+    r = ui.req("ui.approvals", statuses=ALL, areas=areas, per_status=50)
+    got = r.get("data", {})
+    lane_items = [x for s in got.get("lanes", {}) for x in got["lanes"][s]]
+    check("areas filter keeps only those areas", r.get("ok") and lane_items and all(x["area"] in areas for x in lane_items), r)
+    check("areas filter counts match the table", {k: v for k, v in got.get("totals", {}).items() if v} == want, (got.get("totals"), want))
+else:
+    check("areas filter (this copy has no areas)", False, "use a copy with decision areas")
+r = ui.req("ui.approvals", statuses=["shipped"])
+check("approvals refuses an unknown status", r.get("ok") is False and "unknown status" in str(r.get("error")), r)
 check("status allowed", ui.req("status").get("ok"), "")
 for op, extra in [("call", {"tool": "memory_save", "args": {"text": "ui must not write"}}), ("call", {"tool": "item_update", "args": {"id": "D1", "status": "verified"}}),
                   ("ident", {"ident": {"session": "x"}}), ("warm", {}), ("shutdown", {}), ("ui.write", {}), ("memory_save", {})]:

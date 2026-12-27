@@ -29,7 +29,7 @@ v2 writes these exactly as v1.0.0 does: the same columns, the same provenance JS
 ```sql
 CREATE TABLE IF NOT EXISTS tt_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 ```
-Keys: `schema_version` (`2`), `embed_primary` (the model used for search: `minilm` or `leaf`), `vec2_model` (`MongoDB/mdbr-leaf-ir@4262131b`), `vec2_dim` (`768`), `compat_v1` (`1` or `0`), and the self-audit thresholds `audit_approved_hours` (48), `audit_building_hours` (24), `audit_owner_hours` (2), `audit_waiting_hours` (24) and `now_ttl_minutes` (15).
+Keys: `schema_version` (`2`), `embed_primary` (the model used for search: `minilm` or `leaf`), `vec2_model` (`MongoDB/mdbr-leaf-ir@4262131b`), `vec2_dim` (`768`), `compat_v1` (`1` or `0`), and the self-audit thresholds `audit_approved_hours` (48), `audit_building_hours` (24), `audit_owner_hours` (2), `audit_waiting_hours` (24) and `now_ttl_minutes` (15). Auto-capture reads `capture` (`off` turns it off).
 
 ### `memories_vec2`: vectors from the new model
 ```sql
@@ -68,14 +68,14 @@ CREATE TRIGGER IF NOT EXISTS events_append_only_d BEFORE DELETE ON events
 ```
 Every save and every status change is one event, written in the same transaction as the table rows it affects. The other tables are projections of the log. Rows written before the log existed, or by v1.0.0, have no events, and `memories` stays the record for those. A write that carries an `idempotency_key` that's already in the log is not applied again. The caller gets the first result back.
 
-Event types: `memory.insert` (memory id, kind, text, source, tool), `memory.observe`, `memory.supersede` (active, old, topic), `memory.save` (the reply, for idempotency), `item.create`, `item.status`, `item.eta`, `item.progress`, `item.update`, `item.reply`, `now.task`, `now.ask`, `now.handoff`, `now.note`, `now.answer`, `now.done`, `ingest.file` (path, byte range, counts), `audit.flag` (item, flag).
+Event types: `memory.insert` (memory id, kind, text, source, tool), `memory.observe`, `memory.supersede` (active, old, topic), `memory.save` (the reply, for idempotency), `item.create`, `item.status`, `item.eta`, `item.progress`, `item.update`, `item.reply`, `now.task`, `now.ask`, `now.handoff`, `now.note`, `now.answer`, `now.done`, `ingest.file` (path, byte range, counts), `audit.flag` (item, flag), `report.daily` (day and counts). Auto-capture keeps its byte offset per transcript in `ingest_files`, under the path `capture:<transcript path>`.
 
 ### `items`: decisions, asks and tasks
 ```sql
 CREATE TABLE IF NOT EXISTS items (
   id TEXT PRIMARY KEY,                -- ULID
-  num INTEGER NOT NULL UNIQUE,        -- one sequence; shown as D12 (decision), A3 (ask), T7 (task)
-  kind TEXT NOT NULL,                 -- decision | ask | task
+  num INTEGER NOT NULL UNIQUE,        -- one sequence; shown as D12 (decision), A3 (ask), T7 (task), C4 (capture)
+  kind TEXT NOT NULL,                 -- decision | ask | task | capture
   project TEXT, area TEXT,
   title TEXT NOT NULL, detail TEXT,
   status TEXT NOT NULL,
@@ -101,7 +101,8 @@ CREATE INDEX IF NOT EXISTS idx_items_owner ON items(owner);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_items_ext ON items(ext_id) WHERE ext_id IS NOT NULL;
 ```
 Statuses by kind:
-- **decision:** `suggested`, then `approved` / `declined` (with a reason) / `superseded`. An approved decision moves on through `building`, `in_release`, `live` and `verified`. Any open item can be `parked` with a reason. Open means approved, building, in_release or live, so not yet verified. Declined items appear in every resume so no agent proposes them again.
+- **decision:** `suggested`, then `approved` / `declined` (with a reason) / `superseded`. An approved decision moves on through `building`, `in_release`, `live` and `verified`; `live` needs the release commit sha in `release`. It can be `waiting` (with a reason) when something holds it up, and any open item can be `parked` with a reason. Open means approved, waiting, building, in_release or live, so not yet verified. Declined items appear in every resume so no agent proposes them again. `area` is the owning team, and `link` holds one link per line (mockups, files). A decision that replaces another sets the old one `superseded` with `superseded_by` pointing at it, and lists and search then show only the current one.
+- **capture:** a decision picked up from a conversation by auto-capture: `to_confirm`, then `confirmed` (with `superseded_by` pointing at the decision it became) or `dismissed`. `title` is the statement, `evidence` the redacted quote, `detail` the kind of find (approval, decline, rule, decision, peer or voice-record), `from_who` who said it, `link` a decision it may replace, `created_at` when it was said.
 - **ask:** `open`, `answered`, `done`, `stale`.
 - **task:** `open`, `working`, `needs` (needs the user), `blocked`, `done`, `dropped`. Progress 100 marks a task done.
 
