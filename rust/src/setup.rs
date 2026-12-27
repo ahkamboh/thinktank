@@ -92,6 +92,7 @@ fn value_end(b: &[u8], i: usize) -> Result<usize, String> {
 
 struct Entry {
     key: String,
+    key_start: usize,
     val_start: usize,
     val_end: usize,
 }
@@ -108,6 +109,7 @@ fn entries(b: &[u8], i: usize) -> Result<Vec<Entry>, String> {
     }
     loop {
         j = ws(b, j);
+        let j0 = j;
         let ke = string_end(b, j)?;
         let key: String = serde_json::from_slice(&b[j..ke]).map_err(|e| e.to_string())?;
         j = ws(b, ke);
@@ -116,7 +118,7 @@ fn entries(b: &[u8], i: usize) -> Result<Vec<Entry>, String> {
         }
         let vs = ws(b, j + 1);
         let ve = value_end(b, vs)?;
-        out.push(Entry { key, val_start: vs, val_end: ve });
+        out.push(Entry { key, key_start: j0, val_start: vs, val_end: ve });
         j = ws(b, ve);
         match b.get(j) {
             Some(b',') => j += 1,
@@ -187,32 +189,130 @@ pub fn set_json_key(text: &str, outer: &str, inner: &str, value: &Value) -> Resu
     Ok(out)
 }
 
+/// The JSON text without `outer.inner`; every other byte kept. Removing a key
+/// that `set_json_key` added gives back the text exactly as it was.
+pub fn remove_json_key(text: &str, outer: &str, inner: &str) -> Result<String, String> {
+    serde_json::from_str::<Value>(text).map_err(|e| format!("config is not valid JSON: {e}"))?;
+    let b = text.as_bytes();
+    let top = entries(b, ws(b, 0))?;
+    let Some(ms) = top.iter().find(|e| e.key == outer && b.get(e.val_start) == Some(&b'{')) else {
+        return Ok(text.to_string());
+    };
+    let items = entries(b, ms.val_start)?;
+    let Some(i) = items.iter().position(|e| e.key == inner) else {
+        return Ok(text.to_string());
+    };
+    let out = if i + 1 < items.len() {
+        format!("{}{}", &text[..items[i].key_start], &text[items[i + 1].key_start..])
+    } else if i > 0 {
+        format!("{}{}", &text[..items[i - 1].val_end], &text[items[i].val_end..])
+    } else {
+        format!("{}{}", &text[..ms.val_start + 1], &text[items[i].val_end..])
+    };
+    let check: Value = serde_json::from_str(&out).map_err(|e| format!("edit produced invalid JSON: {e}"))?;
+    if check[outer].get(inner).is_some() {
+        return Err("edit did not land".into());
+    }
+    Ok(out)
+}
+
 /// Settings text with thinktank's hooks added (or, with `remove`, taken out),
 /// keeping every other hook the user has.
 pub fn set_hooks(text: &str, exe: &str, with_prompt: bool, remove: bool) -> Result<String, String> {
     let mut out = if text.trim().is_empty() { "{}\n".to_string() } else { text.to_string() };
+    serde_json::from_str::<Value>(&out).map_err(|e| format!("config is not valid JSON: {e}"))?;
     let events: Vec<(&str, Value)> = if remove {
         ["SessionStart", "PreCompact", "Stop", "UserPromptSubmit"].iter().map(|e| (*e, json!([]))).collect()
     } else {
         crate::hooks::hook_entries(exe, with_prompt)
     };
-    for (event, ours) in events {
-        let cur: Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
-        let existing = cur["hooks"][event].as_array().cloned().unwrap_or_default();
-        if remove && existing.is_empty() {
+    // The user's hook groups are never re-rendered: thinktank's group is cut
+    // out or appended as bytes, so remove after add gives back the file exactly.
+    for (event, ours) in &events {
+        loop {
+            let Some(els) = hook_array(&out, event)? else { break };
+            let mut at = None;
+            for (k, (s, e)) in els.iter().enumerate() {
+                let g: Value = serde_json::from_str(&out[*s..*e]).map_err(|e| e.to_string())?;
+                if is_ours(&g) {
+                    at = Some(k);
+                    break;
+                }
+            }
+            let Some(k) = at else { break };
+            out = if els.len() == 1 {
+                remove_json_key(&out, "hooks", event)?
+            } else if k + 1 < els.len() {
+                format!("{}{}", &out[..els[k].0], &out[els[k + 1].0..])
+            } else {
+                format!("{}{}", &out[..els[k - 1].1], &out[els[k].1..])
+            };
+        }
+        let add = ours.as_array().cloned().unwrap_or_default();
+        if add.is_empty() {
             continue;
         }
-        let mut kept: Vec<Value> = existing
-            .into_iter()
-            .filter(|g| !g.to_string().contains(" hook session-start") && !g.to_string().contains(" hook pre-compact")
-                && !g.to_string().contains(" hook stop") && !g.to_string().contains(" hook prompt"))
-            .collect();
-        if let Some(arr) = ours.as_array() {
-            kept.extend(arr.iter().cloned());
+        out = match hook_array(&out, event)? {
+            Some(els) if !els.is_empty() => {
+                let last = els[els.len() - 1].1;
+                let ind = indent_at(&out, els[0].0);
+                let tail: String = add.iter().map(|g| format!(",\n{ind}{}", pretty(g, &ind))).collect();
+                format!("{}{tail}{}", &out[..last], &out[last..])
+            }
+            _ => set_json_key(&out, "hooks", event, &Value::Array(add))?,
+        };
+    }
+    let check: Value = serde_json::from_str(&out).map_err(|e| format!("edit produced invalid JSON: {e}"))?;
+    for (event, ours) in &events {
+        let have = check["hooks"][*event].as_array().cloned().unwrap_or_default();
+        let n = have.iter().filter(|g| is_ours(g)).count();
+        if n != ours.as_array().map_or(0, |a| a.len()) {
+            return Err("edit did not land".into());
         }
-        out = set_json_key(&out, "hooks", event, &Value::Array(kept))?;
     }
     Ok(out)
+}
+
+fn is_ours(g: &Value) -> bool {
+    let s = g.to_string();
+    [" hook session-start", " hook pre-compact", " hook stop", " hook prompt"].iter().any(|m| s.contains(m))
+}
+
+/// Byte ranges of the elements of the array whose `[` is at `i`.
+fn elements(b: &[u8], i: usize) -> Result<Vec<(usize, usize)>, String> {
+    if b.get(i) != Some(&b'[') {
+        return Err("expected an array".into());
+    }
+    let mut out = Vec::new();
+    let mut j = ws(b, i + 1);
+    if b.get(j) == Some(&b']') {
+        return Ok(out);
+    }
+    loop {
+        let s = ws(b, j);
+        let e = value_end(b, s)?;
+        out.push((s, e));
+        j = ws(b, e);
+        match b.get(j) {
+            Some(b',') => j += 1,
+            Some(b']') => return Ok(out),
+            _ => return Err("expected ',' or ']'".into()),
+        }
+    }
+}
+
+/// The elements of `hooks.<event>`, when that is an array.
+fn hook_array(text: &str, event: &str) -> Result<Option<Vec<(usize, usize)>>, String> {
+    let b = text.as_bytes();
+    let top = entries(b, ws(b, 0))?;
+    let Some(h) = top.iter().find(|e| e.key == "hooks" && b.get(e.val_start) == Some(&b'{')) else {
+        return Ok(None);
+    };
+    let evs = entries(b, h.val_start)?;
+    let Some(ev) = evs.iter().find(|e| e.key == event && b.get(e.val_start) == Some(&b'[')) else {
+        return Ok(None);
+    };
+    Ok(Some(elements(b, ev.val_start)?))
 }
 
 /// Codex: set or add the `[mcp_servers.thinktank]` table.
@@ -415,8 +515,46 @@ mod tests {
         let removed: Value = serde_json::from_str(&set_hooks(&added, "/bin/tt", false, true).unwrap()).unwrap();
         assert_eq!(removed["hooks"]["Stop"].as_array().unwrap().len(), 1);
         assert_eq!(removed["hooks"]["Stop"][0]["hooks"][0]["command"], "say done");
-        assert_eq!(removed["hooks"]["SessionStart"].as_array().unwrap().len(), 0);
+        assert!(removed["hooks"].get("SessionStart").is_none());
         assert_eq!(removed["hooks"]["PreToolUse"][0]["hooks"][0]["command"], "guard");
+        // On a file written the way Claude Code writes it (2-space JSON), remove
+        // after add is the original text, byte for byte.
+        let pretty_src = serde_json::to_string_pretty(&serde_json::from_str::<Value>(src).unwrap()).unwrap() + "\n";
+        let added = set_hooks(&pretty_src, "/bin/tt", false, false).unwrap();
+        assert_eq!(set_hooks(&added, "/bin/tt", false, true).unwrap(), pretty_src);
+        let with_prompt = set_hooks(&pretty_src, "/bin/tt", true, false).unwrap();
+        assert_eq!(set_hooks(&with_prompt, "/bin/tt", true, true).unwrap(), pretty_src);
+    }
+
+    #[test]
+    fn hooks_never_rerender_user_groups() {
+        // Keys out of sorted order and a one-line array: both must survive as written.
+        let user_stop = "{\n        \"hooks\": [\n          {\n            \"type\": \"command\",\n            \"command\": \"say done\",\n            \"async\": true\n          }\n        ]\n      }";
+        let src = format!(
+            "{{\n  \"hooks\": {{\n    \"SessionStart\": [{{\"matcher\": \"\", \"hooks\": [{{\"type\": \"command\", \"command\": \"a\"}}]}}],\n    \"Stop\": [\n      {user_stop}\n    ]\n  }},\n  \"z\": 1\n}}\n"
+        );
+        let added = set_hooks(&src, "/bin/tt", false, false).unwrap();
+        assert!(added.contains(user_stop));
+        assert!(added.contains("[{\"matcher\": \"\", \"hooks\": [{\"type\": \"command\", \"command\": \"a\"}]}"));
+        let v: Value = serde_json::from_str(&added).unwrap();
+        assert_eq!(v["hooks"]["Stop"][1]["hooks"][0]["command"], "/bin/tt hook stop");
+        assert_eq!(v["hooks"]["SessionStart"][1]["hooks"][0]["command"], "/bin/tt hook session-start");
+        assert_eq!(set_hooks(&added, "/bin/tt", false, false).unwrap(), added);
+        assert_eq!(set_hooks(&added, "/bin/tt", false, true).unwrap(), src);
+        // Ours first in an event still comes out cleanly.
+        let first = "{\"hooks\": {\"Stop\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"/bin/tt hook stop\"}]}, {\"hooks\": []}]}}";
+        assert_eq!(set_hooks(first, "/bin/tt", false, true).unwrap(), "{\"hooks\": {\"Stop\": [{\"hooks\": []}]}}");
+    }
+
+    #[test]
+    fn remove_key_keeps_other_bytes() {
+        let src = "{\n  \"hooks\": {\n    \"A\": [1],\n    \"B\": [2],\n    \"C\": [3]\n  },\n  \"x\": 1\n}\n";
+        assert_eq!(remove_json_key(src, "hooks", "A").unwrap(), "{\n  \"hooks\": {\n    \"B\": [2],\n    \"C\": [3]\n  },\n  \"x\": 1\n}\n");
+        assert_eq!(remove_json_key(src, "hooks", "B").unwrap(), "{\n  \"hooks\": {\n    \"A\": [1],\n    \"C\": [3]\n  },\n  \"x\": 1\n}\n");
+        assert_eq!(remove_json_key(src, "hooks", "C").unwrap(), "{\n  \"hooks\": {\n    \"A\": [1],\n    \"B\": [2]\n  },\n  \"x\": 1\n}\n");
+        assert_eq!(remove_json_key(src, "hooks", "Z").unwrap(), src);
+        let one = "{\"hooks\": {\"A\": [1]}}";
+        assert_eq!(remove_json_key(one, "hooks", "A").unwrap(), "{\"hooks\": {}}");
     }
 
     #[test]

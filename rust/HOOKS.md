@@ -11,7 +11,7 @@ MCP instructions and rule files ask agents to use thinktank. Hooks make it autom
 | `Stop` | `thinktank hook stop` | At most once every 30 minutes per session, and only if the session made no thinktank write in the last 15 minutes, it asks the agent once to record any new decision, approval, ask, status, progress or ETA. Claude Code's `stop_hook_active` flag prevents loops. |
 | `UserPromptSubmit` (optional, `--with-prompt`) | `thinktank hook prompt` | On the first prompt of a session only, it adds the project's open items, up to 250 tokens. |
 
-## Installing (at the v2 switch-over)
+## Installing
 
 ```
 thinktank setup --hooks              # adds the three hooks to ~/.claude/settings.json
@@ -20,9 +20,9 @@ thinktank setup --hooks --dry-run    # shows the result, writes nothing
 thinktank setup --remove-hooks       # takes thinktank's hooks out again
 ```
 
-`setup` backs up `settings.json` first (`settings.json.bak-thinktank-<ms>`) and writes the new file atomically. It changes only the arrays under `hooks.<Event>`, keeping every hook the user already has, and running it twice changes nothing. This was tested on a copy of a real `settings.json` with 11 existing hook events: all were kept, and `--remove-hooks` restored them exactly.
+`setup` backs up `settings.json` first (`settings.json.bak-thinktank-<ms>`) and writes the new file atomically. It never rewrites the hooks the user already has: thinktank's entry is appended after them as text, and `--remove-hooks` cuts out only that text (and the event key, if thinktank's hook was the only thing in it). Running it twice changes nothing, and remove after install gives the file back byte for byte, whatever its formatting. This was tested on a copy of a real `settings.json` with 11 existing hook events.
 
-Hooks touch every session, so install them deliberately, at the switch-over.
+Hooks touch every session, so install them deliberately.
 
 ## Other clients
 
