@@ -23,11 +23,13 @@ Setup: Node 26.8.1 (SQLite 3.53.4, sqlite-vec 0.1.9, transformers.js 3.8.1, onnx
 
 The 18k stored MiniLM vectors stay valid in v2, and switching editions changes no answer.
 
+Run again on 27 Dec 2026 against the switch-over backup (18,437 memories) with the release build: `memory_stats` identical, 50 of 50 search, 11 of 11 resume and 5 of 5 recent replies identical, recall@5 1.0 for both, and 200 of 200 replayed saves gave identical replies and actions, with identical final stats.
+
 Recall@5 on the auto-generated queries was 1.0 for both editions. Those queries reuse words from the memory they label, so they only check that search finds a memory by its own words. The harder labeled set below is the one that compares models.
 
 ## New tools (end to end on a scratch database)
 
-`parity/e2e_tracker.py` passes 28 of 28 checks with two sessions on one daemon. It covers the decision lifecycle, the warning when a declined idea is proposed again, the live board (status, ask, answer), idempotent writes, the resume block (tracker first, then v1's memory text), merges across tools, "D3 is live" in a save moving D3 to live, a secret in a save being redacted, the JSON mode, zod-style validation errors, events carrying lineage, the log being append-only (an UPDATE is refused), and no secret anywhere in the file.
+`parity/e2e_tracker.py` passes 44 of 44 checks with two sessions on one daemon. It covers asks and tasks (`item_*`: progress, ETA, late-task flags, wrong status refused), the tracker importer (re-import is a no-op, changed rows update in place), the decision lifecycle, the warning when a declined idea is proposed again, the live board (status, ask, answer), idempotent writes, the resume block (tracker first, then v1's memory text), merges across tools, "D3 is live" in a save moving D3 to live, a secret in a save being redacted, the JSON mode, zod-style validation errors, events carrying lineage, the log being append-only (an UPDATE is refused), and no secret anywhere in the file.
 
 ## Transcript ingest (one real transcript, on a database copy)
 
@@ -56,7 +58,7 @@ The new model scores every pair higher than MiniLM does, so its thresholds were 
 | search floor | 0.25 | 0.33 |
 | related floor | 0.30 | 0.36 |
 
-Nearest-neighbour cosine p50 is 0.72 for MiniLM and 0.78 for the new model. Unrelated query-to-memory p90 is 0.25 and 0.33. Searches use the new model once `thinktank model leaf` is set. Until then, MiniLM stays the default, so behaviour doesn't change before the switch-over.
+Nearest-neighbour cosine p50 is 0.72 for MiniLM and 0.78 for the new model. Unrelated query-to-memory p90 is 0.25 and 0.33. Searches use the new model once `thinktank model leaf` is set. MiniLM stays the default: it matches v1's results exactly and uses less RAM and CPU. [BENCH.md](BENCH.md#why-minilm-is-the-default) has the measurements.
 
 ## Items, importer and UI API
 

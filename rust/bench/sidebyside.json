@@ -1,0 +1,211 @@
+{
+ "machine": {
+  "cpu": "Apple M1 Pro",
+  "cores": 10,
+  "ram_gb": 32
+ },
+ "memories": 18284,
+ "load": {
+  "start": [
+   17.2,
+   21.3,
+   24.4
+  ],
+  "startup": [
+   20.9,
+   21.8,
+   24.5
+  ],
+  "cold": [
+   21.1,
+   21.8,
+   24.5
+  ],
+  "latency_rounds_1min": [
+   21.5,
+   21.5,
+   21.5,
+   20.8,
+   20.8,
+   20.8,
+   22.9,
+   22.9,
+   22.9,
+   22.3
+  ],
+  "idle": [
+   16.9,
+   20.7,
+   23.9
+  ],
+  "end": [
+   17.1,
+   20.6,
+   23.8
+  ]
+ },
+ "editions": {
+  "node": {
+   "startup_ms": {
+    "n": 100,
+    "p50": 259.73,
+    "p95": 297.09,
+    "mean": 289.97
+   },
+   "cold_first_search_ms": {
+    "n": 10,
+    "p50": 394.29,
+    "p95": 655.22,
+    "mean": 421.94
+   },
+   "ram_mb_just_started": 112.9,
+   "memory_resume_ms": {
+    "n": 100,
+    "p50": 8.34,
+    "p95": 10.52,
+    "mean": 8.72
+   },
+   "memory_search_ms": {
+    "n": 100,
+    "p50": 21.18,
+    "p95": 26.85,
+    "mean": 22.4
+   },
+   "memory_save_ms": {
+    "n": 100,
+    "p50": 13.8,
+    "p95": 18.3,
+    "mean": 14.96
+   },
+   "cpu_pct_idle": 0.0,
+   "ram_mb_idle_after_work": 443.0,
+   "load_sessions": {
+    "sessions": 10,
+    "search_ms": {
+     "n": 200,
+     "p50": 96.22,
+     "p95": 247.47,
+     "mean": 112.47
+    },
+    "searches_per_s": 83.1,
+    "ram_mb_peak": 4334.0,
+    "ram_mb_end": 4334.0,
+    "cpu_pct_busy": 694.3,
+    "cpu_ms_per_search": 83.6,
+    "load_1min": 16.8
+   }
+  },
+  "rust-minilm": {
+   "startup_ms": {
+    "n": 100,
+    "p50": 8.88,
+    "p95": 10.48,
+    "mean": 9.08
+   },
+   "cold_first_search_ms": {
+    "n": 10,
+    "p50": 62.18,
+    "p95": 67.86,
+    "mean": 63.83
+   },
+   "ram_mb_just_started": 107.8,
+   "memory_resume_ms": {
+    "n": 100,
+    "p50": 8.42,
+    "p95": 10.06,
+    "mean": 9.36
+   },
+   "memory_search_ms": {
+    "n": 100,
+    "p50": 20.23,
+    "p95": 23.56,
+    "mean": 22.41
+   },
+   "memory_save_ms": {
+    "n": 100,
+    "p50": 14.92,
+    "p95": 17.23,
+    "mean": 15.25
+   },
+   "cpu_pct_idle": 0.17,
+   "ram_mb_idle_after_work": 128.9,
+   "load_sessions": {
+    "sessions": 10,
+    "search_ms": {
+     "n": 200,
+     "p50": 102.77,
+     "p95": 199.18,
+     "mean": 114.73
+    },
+    "searches_per_s": 85.3,
+    "ram_mb_peak": 234.8,
+    "ram_mb_end": 234.8,
+    "cpu_pct_busy": 473.5,
+    "cpu_ms_per_search": 55.5,
+    "load_1min": 16.7
+   }
+  },
+  "rust-leaf": {
+   "startup_ms": {
+    "n": 100,
+    "p50": 8.67,
+    "p95": 10.28,
+    "mean": 8.89
+   },
+   "cold_first_search_ms": {
+    "n": 10,
+    "p50": 100.95,
+    "p95": 137.89,
+    "mean": 105.16
+   },
+   "ram_mb_just_started": 109.7,
+   "memory_resume_ms": {
+    "n": 100,
+    "p50": 8.25,
+    "p95": 10.34,
+    "mean": 8.5
+   },
+   "memory_search_ms": {
+    "n": 100,
+    "p50": 37.07,
+    "p95": 58.92,
+    "mean": 39.28
+   },
+   "memory_save_ms": {
+    "n": 100,
+    "p50": 26.94,
+    "p95": 34.45,
+    "mean": 28.16
+   },
+   "cpu_pct_idle": 0.23,
+   "ram_mb_idle_after_work": 221.4,
+   "load_sessions": {
+    "sessions": 10,
+    "search_ms": {
+     "n": 200,
+     "p50": 263.58,
+     "p95": 451.44,
+     "mean": 276.4
+    },
+    "searches_per_s": 34.9,
+    "ram_mb_peak": 334.4,
+    "ram_mb_end": 334.4,
+    "cpu_pct_busy": 565.0,
+    "cpu_ms_per_search": 161.6,
+    "load_1min": 17.1
+   }
+  }
+ },
+ "disk_mb": {
+  "v1_tables": 45.7,
+  "v2_extra_tables": 0.9,
+  "leaf_vectors": 54.7
+ },
+ "install_mb": {
+  "node_runtime": 53.8,
+  "node_modules": 444.8,
+  "rust_binary": 4.5,
+  "model_minilm": 86.9,
+  "model_leaf": 87.9
+ }
+}

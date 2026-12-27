@@ -138,8 +138,11 @@ def table():
             p = p95(e) if p95 else None
             cells.append("<td>%s%s</td>" % (fmt(val(e), unit), ("<br><small>p95 %s</small>" % fmt(p, unit)) if p is not None else ""))
         a, b = val("node"), val("rust-minilm")
-        r = ratio(a, b) if lower else ratio(b, a)
-        out.append("<tr><th>%s</th>%s<td>%s</td></tr>" % (html.escape(title), "".join(cells), "%.2fx" % r if b else ""))
+        if a and b:
+            cell = "%.2fx" % (ratio(a, b) if lower else ratio(b, a))
+        else:
+            cell = "under 1% of a core for both" if unit == "% of a core" else ""
+        out.append("<tr><th>%s</th>%s<td>%s</td></tr>" % (html.escape(title), "".join(cells), cell))
     for setname, label in (("labeled", "hand-labeled"), ("auto", "auto-generated")):
         for k, kl in (("r1", "found at #1"), ("r5", "in the top 5")):
             cells = "".join("<td>%d of %d</td>" % (qual[setname][e][k], qual["n"]) for e, _ in EDS)

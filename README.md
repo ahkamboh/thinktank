@@ -138,14 +138,23 @@ Other commands: `thinktank status` (daemon pid, sessions, memory use, vector cou
 
 ## Speed and resources
 
-Measured on one Mac with the same 18,000-memory store for both editions. Full numbers and method are in [rust/BENCH.md](rust/BENCH.md).
+Measured side by side on one Mac (Apple M1 Pro, 32 GB, with other work running), each edition on its own copy of the same 18,284-memory store. Each latency is 100 calls. The full method, the leaf model's numbers and the search quality results are in [rust/BENCH.md](rust/BENCH.md), and the chart is [rust/bench/side-by-side.html](rust/bench/side-by-side.html).
 
-| | v1 (Node) | v2 (Rust) |
-|---|---|---|
-| Program size | 445 MB of `node_modules` plus Node | 5 MB binary |
-| Memory with 10 sessions open | 4,328 MB | 218 MB |
-| Session startup | 250 to 1,036 ms | 10 ms |
-| Warm search, p50 | 22.9 ms | 18.4 ms |
+| | v1 (Node) | v2 (Rust) | Difference |
+|---|---|---|---|
+| Session startup, p50 | 260 ms | 8.9 ms | 29x faster |
+| First search after a restart, p50 | 394 ms | 62 ms | 6.3x faster |
+| `memory_search`, p50 / p95 | 21.2 / 26.9 ms | 20.2 / 23.6 ms | about the same |
+| `memory_resume`, p50 | 8.3 ms | 8.4 ms | the same |
+| `memory_save`, p50 | 13.8 ms | 14.9 ms | 1 ms slower |
+| RAM, one session | 443 MB | 129 MB | 71% less |
+| RAM, 10 sessions searching | 4,334 MB | 235 MB | 95% less |
+| CPU per search, 10 sessions busy | 83.6 ms | 55.5 ms | 1.5x less |
+| CPU while idle | 0.00% | 0.17% | both under 1% of a core |
+| Program size | 499 MB (Node plus `node_modules`) | 4.5 MB | 111x smaller |
+| Store on disk | 45.7 MB | 46.6 MB | 0.9 MB more |
+
+Warm calls cost about the same in both, since both spend that time in SQLite and the same model. v2 saves its time at startup, and its memory by loading the model once for every session instead of once per session.
 
 ## The Node edition (v1)
 

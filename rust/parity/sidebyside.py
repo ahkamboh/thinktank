@@ -175,8 +175,9 @@ def save_text(i):
 
 
 def main():
+    live_dir = os.path.dirname(LIVE) + os.sep
+    assert not (os.path.realpath(OUTDIR) + os.sep).startswith(live_dir), "write the copies outside ~/.thinktank"
     os.makedirs(OUTDIR, exist_ok=True)
-    assert os.path.realpath(OUTDIR).startswith(os.path.expanduser("~/Documents/claude/")), "work under ~/Documents/claude"
     eds = []
     for name, cmd, extra in (
         ("node", [NODE, "--no-warnings=ExperimentalWarning", NODE_CLI, "serve"], {}),
