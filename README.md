@@ -1,178 +1,213 @@
 # thinktank
 
-**One private brain for every AI.** A local-first universal memory layer that
-lets every AI coding agent (Cursor, Claude Code, Codex) and consumer web chat
-(ChatGPT, Claude.ai) share the same memory.
+thinktank is one shared memory for all your AI tools. Claude Code, Cursor, Codex and Claude Desktop read and write the same SQLite file on your machine, so a decision you make in one tool is there when you open the next. Nothing leaves the machine. There is no cloud service, no account and no API key.
 
-Decide something in ChatGPT today, and Cursor knows it tomorrow - without you
-repeating yourself. Everything lives in a single SQLite file on your machine.
-No cloud, no account, no API keys.
+There are two editions. They use the same database file and schema ([SCHEMA.md](SCHEMA.md)), so you can move from one to the other and back without losing anything.
 
-> Status: MVP complete (P1-P6). Works end-to-end today. The browser-extension
-> DOM scraping needs validation against the live sites, and the optional LLM
-> extractor is wired but not yet calling a model.
-
-## ⚡ Set it up with your AI agent
-
-New here? Paste this into **Claude Code, Cursor, Codex — or any AI agent** and it'll set thinktank up for you:
-
-```
-You are helping me set up thinktank — a local-first memory layer that gives all my AI
-tools one shared, private brain (https://github.com/ahkamboh/thinktank). It runs 100%
-on my machine (127.0.0.1) — nothing leaves my device. Set it up for me:
-
-1. clone + build (one time):
-   git clone https://github.com/ahkamboh/thinktank
-   cd thinktank && pnpm install && pnpm -r build
-2. wire thinktank's MCP into my AI apps (drop any flag I don't use):
-   node packages/cli/dist/cli.js setup --cursor --claude --claude-desktop --codex
-3. keep the local server running for the browser-extension "Import to memory" button
-   (macOS; it adds a login item, so ask me first):
-   node packages/cli/dist/cli.js setup --daemon   # localhost:4319
-   (elsewhere, or if I say no: node packages/cli/dist/cli.js serve --http)
-4. verify it works: save a test memory, then recall it in a fresh prompt.
-
-If a step needs my input (which agents, the port, pnpm vs npm), ask me first.
-```
-
-## See it in 30 seconds
-
-```bash
-pnpm install && pnpm -r build
-node packages/cli/dist/cli.js demo   # narrated, uses a throwaway db
-```
-
-The demo proves the headline: a decision made in ChatGPT is recalled
-**semantically** by Cursor the next day, a pasted API key is **redacted** before
-storage, and a later conflicting decision is **superseded** and logged.
-
-## Why
-
-Ten OSS tools already give coding agents "memory." None of them:
-
-1. ingest your **consumer web chats** (ChatGPT / Claude.ai), and
-2. truly **merge** knowledge across sources (dedupe + conflict resolution +
-   one timeline).
-
-thinktank focuses on exactly those two things. Everything else reuses boring,
-proven infrastructure.
+- **v2, in Rust** ([`rust/`](rust/)). One 5 MB binary, and one background process shared by every session on the machine. Use this one for coding agents on macOS and Windows.
+- **v1, in Node** ([`packages/`](packages/) and [`apps/`](apps/)). The original edition. It also has the browser extension that imports ChatGPT and Claude.ai chats, the HTTP server, and optional encryption at rest.
 
 ## How it works
 
-```
-Capture  ->  Merge engine            ->  One local DB     ->  Smart retrieval   ->  Any agent
-(MCP /        (redact secrets,           (~/.thinktank/       (hybrid search,
- extension /   extract, dedupe,           thinktank.db)        token-budgeted)
- export)       resolve conflicts)
-```
+Every agent session starts `thinktank serve` as its MCP server. In v2 that process is a thin relay. It answers the MCP handshake itself and passes tool calls over a local socket to one daemon, which holds the database connection and the embedding model for the whole machine. On macOS the socket is a unix socket in `~/.thinktank`. On Windows it is a port on 127.0.0.1 with a token file in `%LOCALAPPDATA%\thinktank`. The daemon starts the first time a session needs it, and exits after 30 minutes with no sessions.
 
-- **Capture** - coding agents write over MCP; web chats are imported via a
-  browser "Import to memory" button (sends only to `localhost`) or an export
-  file.
-- **Redact** - every ingest path strips secrets (API keys, AWS keys, tokens,
-  private keys, credentialed URLs, `KEY=secret` pairs) *before* anything is
-  embedded, indexed, or stored.
-- **Merge** - a note saved with `memory_save` is kept as one memory, as
-  written. Raw chat and exports are split into atomic memories
-  (`decision | fact | preference | constraint | state | code`). Exact repeats
-  are de-duplicated, and when a short statement flips an older one (same
-  subject, different value) the newest wins; the older one is marked
-  superseded and logged.
-- **Store** - a single local SQLite database (WAL mode, so every open agent
-  session can share it). Private by design.
-- **Retrieve** - hybrid semantic + keyword search, scoped to the project inside
-  the index, returns a small token-budgeted set so agents get signal, not 50k
-  tokens of history. `memory_resume` leads with the newest work, then standing
-  constraints and preferences. Project names match regardless of case and
-  `-`/`_`; to map another name (say, a worktree folder) to a project, add it
-  to `~/.thinktank/aliases.json` as `{ "my-app-worktree": "my-app" }`.
+What happens to a memory:
 
-## Quick start
+1. Secrets are redacted before anything is embedded or stored: API keys, AWS keys, tokens, private keys, credentialed URLs and `KEY=secret` pairs.
+2. A note saved with `memory_save` is kept as written. A repeat merges into the memory it repeats. A short statement that flips an older one (same subject, new value) supersedes it, and the change is logged.
+3. Search combines vector search over local sentence embeddings with FTS5 keyword search, scoped to the project, and packs the result into a token budget so an agent gets a short answer.
+4. `memory_resume` leads with recent work, then standing constraints and preferences.
+
+Project names match regardless of case and of `-` or `_`. To map another folder name to a project (a git worktree, say), add it to `~/.thinktank/aliases.json`, for example `{ "my-app-worktree": "my-app" }`.
+
+## Install v2
+
+Build it with a current stable Rust toolchain:
 
 ```bash
-# 1. install + build
-pnpm install
-pnpm -r build
-
-# 2. wire thinktank into your agents (writes their MCP config)
-node packages/cli/dist/cli.js setup --cursor --claude --claude-desktop --codex
-
-# 3a. keep the local server running for the browser extension's "Import to memory" button
-node packages/cli/dist/cli.js setup --daemon      # macOS LaunchAgent, localhost:4319
-#     undo: setup --uninstall-daemon. Not on macOS? Run it yourself:
-node packages/cli/dist/cli.js serve --http
-
-# 3b. ...or import a ChatGPT / Claude.ai data export directly
-node packages/cli/dist/cli.js ingest conversations.json --project=my-app
+git clone https://github.com/ahkamboh/thinktank
+cd thinktank/rust
+cargo build --release
+mkdir -p ~/.thinktank/bin
+cp target/release/thinktank ~/.thinktank/bin/thinktank
 ```
 
-Then load the browser extension (`apps/extension/dist`) unpacked in
-`chrome://extensions` to get the "Import to memory" button on ChatGPT and
-Claude.ai. See [`apps/extension/README.md`](apps/extension/README.md).
+On Windows, copy `target\release\thinktank.exe` to `%LOCALAPPDATA%\thinktank\bin\`.
 
-(Once published, the agent config will use `npx -y @thinktank/cli serve`.)
+Then get the embedding model. If you used v1, you already have it in `~/.thinktank/models` and can skip this step. The script downloads from Hugging Face at a pinned revision and checks every file's hash before keeping it:
 
-Setup writes a node path that survives upgrades (`/opt/homebrew/bin/node`, not
-the `Cellar/node/<version>` directory that `brew upgrade` deletes). If an app
-still can't start thinktank after a node upgrade or after you move the repo,
-run `node packages/cli/dist/cli.js setup --repair`. It rewrites only the
-entries whose node or CLI path is gone.
+```bash
+scripts/fetch-models.sh          # all-MiniLM-L6-v2, about 90 MB
+scripts/fetch-models.sh --leaf   # optional: MongoDB/mdbr-leaf-ir, about 92 MB
+```
+
+Then point your tools at the binary. Each command backs up the config file first and changes only the `thinktank` entry. Add `--dry-run` to see the change without writing it.
+
+```bash
+~/.thinktank/bin/thinktank setup --claude          # Claude Code, ~/.claude.json
+~/.thinktank/bin/thinktank setup --cursor          # ~/.cursor/mcp.json
+~/.thinktank/bin/thinktank setup --codex           # ~/.codex/config.toml
+~/.thinktank/bin/thinktank setup --claude-desktop  # quit Claude Desktop first, it rewrites its config on exit
+```
+
+Sessions that are already open keep their old server until you restart them.
+
+## Moving from v1 to v2
+
+The memories don't move: both editions use `~/.thinktank/thinktank.db`. What I did on my own machine:
+
+1. Back up the database. SQLite's online backup is safe while sessions are using it:
+   `sqlite3 ~/.thinktank/thinktank.db ".backup $HOME/thinktank-backup.db"`
+2. Run the `setup` commands above. They replace the Node command in each config with the v2 binary.
+3. Check that v2 sees the same store: `~/.thinktank/bin/thinktank call memory_stats '{}'` prints the same totals as v1's `memory_stats`.
+
+v1 and v2 can write the same file at the same time, so sessions still running v1 are fine while you switch. v2 adds tables for its own features (`events`, `items`, `now_sessions` and a few more). v1 ignores them, which is why the way back is a config change and nothing else.
+
+## Switching back to v1
+
+From the repo root, let v1's own setup rewrite the configs to the Node command:
+
+```bash
+node packages/cli/dist/cli.js setup --claude --cursor --codex --claude-desktop
+```
+
+Or edit `mcpServers.thinktank` in each config back to:
+
+```json
+{ "command": "/opt/homebrew/bin/node", "args": ["--no-warnings=ExperimentalWarning", "/path/to/thinktank/packages/cli/dist/cli.js", "serve"] }
+```
+
+Then stop the v2 daemon with `~/.thinktank/bin/thinktank stop`. The database needs no change.
+
+## Tools
+
+The five memory tools have the same names, arguments and reply text in both editions.
+
+| Tool | What it does |
+|---|---|
+| `memory_resume` | Loads a project's context at the start of a session, within a token budget. |
+| `memory_search` | Semantic and keyword search over active memories. |
+| `memory_save` | Saves a note. Repeats merge, and a contradicting short statement supersedes the older one. |
+| `memory_recent` | The most recently seen memories. |
+| `memory_stats` | Counts by kind and status, contradictions, and the database path. |
+
+v2 adds a tracker for work that several agents share:
+
+| Tool | What it does |
+|---|---|
+| `decision_suggest` | Records something an agent proposed, or something you approved, with where it came from. Warns when a similar idea was declined before. |
+| `decision_set_status` | Moves a decision along: approved, building, in_release, live, verified. Declined and parked need a reason. |
+| `decision_list` | Lists decisions by status. |
+| `item_add` | Tracks a task (work in progress) or an ask (a request from a person, or one assigned to you). |
+| `item_update` | Updates progress, ETA, status or owner. Every change, including each ETA move and its reason, is kept in the item's history. |
+| `item_list` | Lists tasks, asks and decisions, with filters for kind, project and owner. |
+| `brain_now` | The live board: which sessions are working on what, tasks with progress and ETA, open asks and handoffs, and self-audit warnings. |
+| `brain_post` | Posts your status, asks another session something, leaves a handoff, or closes one. |
+
+`memory_resume` puts the tracker's warnings and open items above the memories, inside the same token budget. The self-audit flags work that was approved but isn't live after 48 hours, tasks stuck in building, items with no owner and ETAs that have passed.
+
+Every v2 tool also takes `format: "json"`. Every write is kept in an append-only `events` table with the agent, app and session that made it, and a write that carries an `idempotency_key` is applied once.
+
+## Claude Code hooks (optional)
+
+MCP instructions ask agents to use thinktank. Hooks make it automatic in Claude Code:
+
+```bash
+~/.thinktank/bin/thinktank setup --hooks --dry-run   # show the change
+~/.thinktank/bin/thinktank setup --hooks             # install
+~/.thinktank/bin/thinktank setup --remove-hooks      # take them out again
+```
+
+`SessionStart` injects the project's resume (500 tokens by default, `THINKTANK_HOOK_BUDGET`), `PreCompact` reminds the session to save before compaction, and `Stop` asks the agent, at most once every 30 minutes, to record any new decision or progress. A hook that fails prints nothing and exits 0, so it never blocks a session. `setup` backs up `~/.claude/settings.json` first and keeps every hook already there. See [rust/HOOKS.md](rust/HOOKS.md).
+
+## Configuration
+
+| Variable | Default | What it sets |
+|---|---|---|
+| `THINKTANK_DB` | `~/.thinktank/thinktank.db` (Windows: `%LOCALAPPDATA%\thinktank\thinktank.db`) | The database file. The daemon's socket, lock and log sit next to it. |
+| `THINKTANK_MODELS` | `~/.thinktank/models` | Where the embedding models are. |
+| `THINKTANK_ALIASES` | `aliases.json` next to the database | Folder name to project mappings. |
+| `THINKTANK_EMBED` | unset | `minilm` or `leaf` pins the search model for a daemon this session starts. |
+| `THINKTANK_IDLE_EXIT_SECS` | `1800` | How long the daemon waits with no sessions before it exits. |
+| `THINKTANK_HOOK_BUDGET` | `500` | Tokens the SessionStart hook may inject. |
+| `THINKTANK_PORTABLE_MATH` | unset | `1` uses the pure-Rust maths path on macOS instead of Accelerate. |
+
+The search model is stored in the database: `thinktank model` shows it, and `thinktank model leaf` or `thinktank model minilm` changes it for every session. Before switching to `leaf`, run `thinktank backfill --space leaf` once to embed the existing memories with it. Saves keep filling the MiniLM index either way, so v1 keeps working on rows v2 wrote.
+
+Other commands: `thinktank status` (daemon pid, sessions, memory use, vector counts), `thinktank stop`, `thinktank call <tool> '<json>'`, and `thinktank ingest --dry-run`, which shows what it would keep from local Claude Code and Codex transcripts without writing anything.
+
+## Speed and resources
+
+Measured side by side on one Mac (Apple M1 Pro, 32 GB, with other work running), each edition on its own copy of the same 18,284-memory store. Each latency is 100 calls. The full method, the leaf model's numbers and the search quality results are in [rust/BENCH.md](rust/BENCH.md), and the chart is [rust/bench/side-by-side.html](rust/bench/side-by-side.html).
+
+| | v1 (Node) | v2 (Rust) | Difference |
+|---|---|---|---|
+| Session startup, p50 | 260 ms | 8.9 ms | 29x faster |
+| First search after a restart, p50 | 394 ms | 62 ms | 6.3x faster |
+| `memory_search`, p50 / p95 | 21.2 / 26.9 ms | 20.2 / 23.6 ms | about the same |
+| `memory_resume`, p50 | 8.3 ms | 8.4 ms | the same |
+| `memory_save`, p50 | 13.8 ms | 14.9 ms | 1 ms slower |
+| RAM, one session | 443 MB | 129 MB | 71% less |
+| RAM, 10 sessions searching | 4,334 MB | 235 MB | 95% less |
+| CPU per search, 10 sessions busy | 83.6 ms | 55.5 ms | 1.5x less |
+| CPU while idle | 0.00% | 0.17% | both under 1% of a core |
+| Program size | 499 MB (Node plus `node_modules`) | 4.5 MB | 111x smaller |
+| Store on disk | 45.7 MB | 46.6 MB | 0.9 MB more |
+
+Warm calls cost about the same in both, since both spend that time in SQLite and the same model. v2 saves its time at startup, and its memory by loading the model once for every session instead of once per session.
+
+## The Node edition (v1)
+
+v1 is still the edition for importing web chats. To set it up:
+
+```bash
+pnpm install
+pnpm -r build
+node packages/cli/dist/cli.js setup --cursor --claude --claude-desktop --codex
+node packages/cli/dist/cli.js setup --daemon   # macOS login item serving localhost:4319 for the extension
+node packages/cli/dist/cli.js serve --http     # or run the HTTP server yourself
+node packages/cli/dist/cli.js ingest conversations.json --project=my-app   # import a ChatGPT or Claude.ai export
+node packages/cli/dist/cli.js demo             # a narrated demo on a throwaway database
+```
+
+Load `apps/extension/dist` unpacked in `chrome://extensions` to get the "Import to memory" button on ChatGPT and Claude.ai ([apps/extension/README.md](apps/extension/README.md)). The extension sends only to `127.0.0.1`.
+
+If an app can't start v1 after a Node upgrade or after you move the repo, run `node packages/cli/dist/cli.js setup --repair`. It rewrites only the entries whose Node or CLI path is gone.
+
+v1 can encrypt memory text at rest (AES-256-GCM): set `THINKTANK_ENCRYPT=1` and give a key with `THINKTANK_KEY` or a key file. With encryption on, the plaintext keyword index is skipped, so search is vector-only. v2 doesn't support encryption yet and refuses to open a database while `THINKTANK_ENCRYPT` is set.
+
+| Package | What it is |
+|---|---|
+| `packages/core` | Storage, embeddings, redaction, encryption, merge engine, retrieval |
+| `packages/mcp-server` | MCP server over stdio and Streamable HTTP, plus the localhost `/ingest` endpoint |
+| `packages/cli` | `thinktank setup`, `serve`, `ingest` and `demo` |
+| `packages/ingest` | ChatGPT and Claude.ai export parsers |
+| `apps/extension` | The "Import to memory" browser button (MV3) |
 
 ## Privacy
 
-- **Local-only.** The browser extension and HTTP server talk to `127.0.0.1`
-  exclusively - there is no remote endpoint, no telemetry, no account.
-- **Secret redaction** runs on every ingest path; raw credentials never get
-  embedded, indexed, or written to disk.
-- **Optional at-rest encryption** (AES-256-GCM): set `THINKTANK_ENCRYPT=1` and
-  provide a key via `THINKTANK_KEY` (passphrase) or a key file. **Default OFF**
-  for a transparent MVP.
-  - Honest tradeoff: the encrypted `text` column is the durable store. To avoid
-    leaving plaintext on disk, the plaintext FTS keyword index is **skipped**
-    when encryption is on (search degrades to semantic/vector-only). The
-    embedding vector is the one remaining plaintext-derived (one-way) artifact.
-    Full index encryption (SQLCipher) is future work.
-
-## Tech
-
-- **TypeScript** monorepo (pnpm workspaces).
-- **Storage:** Node's builtin [`node:sqlite`](https://nodejs.org/api/sqlite.html)
-  + [`sqlite-vec`](https://github.com/asg017/sqlite-vec) (vector KNN) + FTS5
-  (keyword). No native build step.
-- **Embeddings:** [`@huggingface/transformers`](https://github.com/huggingface/transformers.js)
-  running `all-MiniLM-L6-v2` (384-dim) fully on-device.
-- **MCP:** `@modelcontextprotocol/sdk` v1.x (stdio + Streamable HTTP).
-
-> thinktank uses `node:sqlite` (Node >= 22.5) rather than `better-sqlite3`, so
-> there is **no native compilation step** - it runs on bleeding-edge Node
-> (tested on v25) out of the box.
-
-## Packages
-
-| Package                  | Purpose                                            | Status |
-| ------------------------ | -------------------------------------------------- | ------ |
-| `packages/core`          | storage, embeddings, redaction, encryption, merge engine, retrieval | done |
-| `packages/mcp-server`    | MCP server (stdio + Streamable HTTP) + localhost `/ingest` | done |
-| `packages/cli`           | `thinktank setup / serve / ingest / demo`          | done |
-| `packages/ingest`        | ChatGPT + Claude.ai export parsers                 | done |
-| `apps/extension`         | "Import to memory" browser button (MV3)            | done\* |
-
-\* Functional and tested against simulated payloads; live-site DOM scraping
-needs manual validation.
+Everything stays on your machine. The v2 daemon listens only on its unix socket, or on 127.0.0.1 with a token on Windows. It starts with an empty environment plus the few variables it needs, so it never holds your apps' tokens. Redaction runs on every way in, so a pasted key is never embedded, indexed or written to disk. There is no telemetry.
 
 ## Develop
 
+v2:
+
 ```bash
-pnpm install
-pnpm -r build          # build every package (topological)
-pnpm -r typecheck      # typecheck everything
-pnpm --filter @thinktank/core test   # roundtrip + merge + redaction + crypto
-pnpm --filter @thinktank/ingest test # export parsers
-node packages/cli/dist/cli.js demo   # full end-to-end narrated demo
+cd rust
+cargo test
 ```
 
-The default database lives at `~/.thinktank/thinktank.db`; the embedding model
-is cached under `~/.thinktank/models/`. Override the DB path with `THINKTANK_DB`.
+The scripts in [`rust/parity/`](rust/parity/) compare v1 and v2 on a copy of a database: stats, keyword and semantic search results, and a replay of saves. [rust/PARITY.md](rust/PARITY.md) has the latest results. GitHub Actions runs the tests on macOS and Windows for every pull request, and builds release binaries for `v2.*` tags.
+
+v1:
+
+```bash
+pnpm install
+pnpm -r build
+pnpm -r typecheck
+pnpm --filter @thinktank/core test
+pnpm --filter @thinktank/ingest test
+```
 
 ## License
 

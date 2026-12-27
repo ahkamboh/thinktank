@@ -1,0 +1,7 @@
+[build]
+target-dir = "target"
+
+[env]
+# sqlite-vec's crate compiles its C without SIMD; turn on its NEON distance
+# kernels on Apple Silicon (the npm build of sqlite-vec has them on too).
+CFLAGS_aarch64_apple_darwin = "-DSQLITE_VEC_ENABLE_NEON"
