@@ -118,7 +118,11 @@ MCP instructions ask agents to use thinktank. Hooks make it automatic in Claude 
 ~/.thinktank/bin/thinktank setup --remove-hooks      # take them out again
 ```
 
-`SessionStart` injects the project's resume (500 tokens by default, `THINKTANK_HOOK_BUDGET`), `PreCompact` reminds the session to save before compaction, and `Stop` asks the agent, at most once every 30 minutes, to record any new decision or progress. A hook that fails prints nothing and exits 0, so it never blocks a session. `setup` backs up `~/.claude/settings.json` first and keeps every hook already there. See [rust/HOOKS.md](rust/HOOKS.md).
+`SessionStart` injects the project's resume (500 tokens by default, `THINKTANK_HOOK_BUDGET`), and `PreCompact` reminds the session to save before compaction. A hook that fails prints nothing and exits 0, so it never blocks a session. `setup` backs up `~/.claude/settings.json` first and keeps every hook already there.
+
+`Stop` runs auto-capture. At the end of each turn it hands the transcript to the daemon and returns at once. The daemon reads the new lines in the background and queues any approval, rule or decision nobody saved as a capture to confirm (`C7`), with the words, the session and the time. Anything close to what is already stored is skipped. Agents confirm a capture with `decision_suggest {from_capture: "C7"}` or dismiss it with `item_update`. If a session leaves items with no owner or captures to confirm, the user sees a one-line warning. Nothing leaves the machine. `thinktank capture off` turns it off.
+
+Only the user's own words count as approvals: relayed messages are kept as a teammate's, and voice call records as low confidence. Secrets and personal details are masked before a capture is stored. `thinktank report` shows approved decisions not live past their ETA, the captures to confirm, and what got done per project, whenever you ask for it. See [rust/HOOKS.md](rust/HOOKS.md).
 
 ## Configuration
 

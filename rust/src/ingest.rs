@@ -95,7 +95,7 @@ pub fn project_of(cwd: Option<&str>) -> Option<String> {
     Some(name)
 }
 
-fn parse_ts(v: &Value) -> i64 {
+pub fn parse_ts(v: &Value) -> i64 {
     // ISO-8601 "2026-12-27T11:02:03.123Z" without a date crate.
     let Some(s) = v.as_str() else { return now_ms() };
     let num = |a: usize, b: usize| s.get(a..b).and_then(|x| x.parse::<i64>().ok());

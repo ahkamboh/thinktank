@@ -16,28 +16,36 @@ fn e<E: std::fmt::Display>(err: E) -> String {
     err.to_string()
 }
 
-pub const DECISION_STATUSES: [&str; 9] = [
-    "suggested", "approved", "declined", "superseded", "building", "in_release", "live", "verified", "parked",
+pub const DECISION_STATUSES: [&str; 10] = [
+    "suggested", "approved", "declined", "superseded", "building", "in_release", "live", "verified", "parked", "waiting",
 ];
 pub const ASK_STATUSES: [&str; 4] = ["open", "answered", "done", "stale"];
 pub const TASK_STATUSES: [&str; 6] = ["open", "working", "needs", "blocked", "done", "dropped"];
 pub const KINDS: [&str; 3] = ["decision", "ask", "task"];
+/// Decisions and approvals picked up from conversations, waiting for a person
+/// or agent to confirm them (see capture.rs).
+pub const CAPTURE_STATUSES: [&str; 3] = ["to_confirm", "confirmed", "dismissed"];
+
+/// Statuses that need a reason.
+const NEEDS_REASON: [&str; 4] = ["declined", "parked", "superseded", "waiting"];
 
 pub fn statuses(kind: &str) -> &'static [&'static str] {
     match kind {
         "ask" => &ASK_STATUSES,
         "task" => &TASK_STATUSES,
+        "capture" => &CAPTURE_STATUSES,
         _ => &DECISION_STATUSES,
     }
 }
 
-/// Approved and not yet verified.
-pub const DECISION_OPEN: [&str; 4] = ["approved", "building", "in_release", "live"];
+/// Approved and not yet verified (waiting: approved, held up for a reason).
+pub const DECISION_OPEN: [&str; 5] = ["approved", "waiting", "building", "in_release", "live"];
 
 fn prefix(kind: &str) -> char {
     match kind {
         "ask" => 'A',
         "task" => 'T',
+        "capture" => 'C',
         _ => 'D',
     }
 }
@@ -47,6 +55,7 @@ pub fn is_closed(kind: &str, status: &str) -> bool {
     match kind {
         "ask" => matches!(status, "answered" | "done" | "stale"),
         "task" => matches!(status, "done" | "dropped"),
+        "capture" => matches!(status, "confirmed" | "dismissed"),
         _ => matches!(status, "verified" | "declined" | "superseded"),
     }
 }
@@ -241,7 +250,7 @@ pub fn line(it: &Item, now: i64) -> String {
 /// Resolve "D12", "a3", "12", a ULID or an importer id.
 pub fn find(conn: &Connection, id: &str) -> Res<Option<Item>> {
     let t = js::trim(id);
-    let num = t.trim_start_matches(['D', 'd', 'A', 'a', 'T', 't']).parse::<i64>().ok().unwrap_or(-1);
+    let num = t.trim_start_matches(['D', 'd', 'A', 'a', 'T', 't', 'C', 'c']).parse::<i64>().ok().unwrap_or(-1);
     conn.query_row(
         &format!("SELECT {ITEM_COLS} FROM items WHERE id = ?1 OR num = ?2 OR ext_id = ?1"),
         params![t, num],
@@ -326,7 +335,7 @@ fn wants_json(a: &Value) -> bool {
 }
 
 /// Local UTC offset in ms (for ETAs written without a zone).
-fn local_offset_ms(at_ms: i64) -> i64 {
+pub fn local_offset_ms(at_ms: i64) -> i64 {
     #[cfg(unix)]
     {
         let t: libc::time_t = (at_ms / 1000) as libc::time_t;
@@ -390,7 +399,7 @@ pub fn parse_eta(v: &Value, now: i64) -> Option<i64> {
 /// Similarity above which a new suggestion is "the same idea" as a declined one.
 pub const DECLINED_SIM: f64 = 0.82;
 
-fn cosine(a: &[f32], b: &[f32]) -> f64 {
+pub fn cosine(a: &[f32], b: &[f32]) -> f64 {
     if a.len() != b.len() {
         return 0.0;
     }
@@ -528,7 +537,7 @@ pub fn apply(conn: &Connection, who: &Ident, it: &Item, c: &Change, idem: Option
         if !statuses(&it.kind).contains(&s.as_str()) {
             return Err(format!("{} is not a {} status; use one of {}", s, it.kind, statuses(&it.kind).join(", ")));
         }
-        if matches!(s.as_str(), "declined" | "parked" | "superseded") && c.reason.is_none() && it.reason.is_none() {
+        if NEEDS_REASON.contains(&s.as_str()) && c.reason.is_none() && it.reason.is_none() {
             return Err(format!("status {s} needs a reason"));
         }
         status = s.clone();
@@ -619,6 +628,42 @@ pub fn apply(conn: &Connection, who: &Ident, it: &Item, c: &Change, idem: Option
 // Tools
 // ---------------------------------------------------------------------------
 
+/// A git sha (7 to 40 hex characters, at least one a digit) in the text.
+pub fn release_sha(s: &str) -> Option<String> {
+    use std::sync::OnceLock;
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| regex::Regex::new(r"(?i)(?-u:\b)[0-9a-f]{7,40}(?-u:\b)").expect("sha"));
+    re.find_iter(s).map(|m| m.as_str()).find(|m| m.bytes().any(|b| b.is_ascii_digit())).map(str::to_lowercase)
+}
+
+/// A decision goes live only with the release it shipped in.
+fn check_live(kind: &str, status: &str, release: Option<&str>) -> Res<()> {
+    if kind == "decision" && status == "live" && release.and_then(release_sha).is_none() {
+        return Err("live needs a release sha: pass release with the commit it shipped in (7 to 40 hex characters)".into());
+    }
+    Ok(())
+}
+
+/// `links` (a list) and `link` (one), one per line in the link column.
+fn links_arg(a: &Value) -> Vec<String> {
+    let mut v: Vec<String> = match a.get("links") {
+        Some(Value::Array(x)) => x.iter().filter_map(Value::as_str).map(|s| js::trim(s).to_string()).filter(|s| !s.is_empty()).collect(),
+        Some(Value::String(s)) if !js::trim(s).is_empty() => vec![js::trim(s).to_string()],
+        _ => vec![],
+    };
+    if let Some(l) = str_arg(a, "link") {
+        if !v.contains(&l) {
+            v.insert(0, l);
+        }
+    }
+    v
+}
+
+/// The owning team: `team`, or `area` as before.
+fn team_arg(a: &Value) -> Option<String> {
+    str_arg(a, "team").or_else(|| str_arg(a, "area"))
+}
+
 fn change_from_args(a: &Value, now: i64) -> Change {
     Change {
         status: str_arg(a, "status"),
@@ -633,23 +678,56 @@ fn change_from_args(a: &Value, now: i64) -> Change {
         eta: a.get("eta").and_then(|v| parse_eta(v, now)),
         eta_reason: redact(str_arg(a, "eta_reason")),
         title: redact(str_arg(a, "title")),
+        detail: redact(str_arg(a, "detail")),
+        area: team_arg(a),
         ..Default::default()
     }
 }
 
 fn create_from_args(brain: &Brain, who: &Ident, a: &Value, kind: &str) -> Res<String> {
-    let title = redact(str_arg(a, "title").or_else(|| str_arg(a, "what"))).ok_or("title is required")?;
-    let default_status = match kind {
-        "decision" => "suggested",
+    // Confirming a capture: its words are the defaults.
+    let capture = match (kind, str_arg(a, "from_capture")) {
+        ("decision", Some(c)) => {
+            let it = find(&brain.store().conn, &c)?.ok_or(format!("no capture {c}"))?;
+            if it.kind != "capture" {
+                return Err(format!("{c} is not a capture"));
+            }
+            if it.status != "to_confirm" {
+                return Err(format!("{c} is already {}", it.status));
+            }
+            Some(it)
+        }
+        (_, Some(_)) => return Err("from_capture works with decision_suggest".into()),
+        _ => None,
+    };
+    let title = redact(str_arg(a, "title").or_else(|| str_arg(a, "what")).or_else(|| capture.as_ref().map(|c| c.title.clone())))
+        .ok_or("title is required")?;
+    let default_status = match (kind, &capture) {
+        ("decision", Some(c)) if c.detail.as_deref() == Some("decline") => "declined",
+        ("decision", Some(_)) => "approved",
+        ("decision", None) => "suggested",
         _ => "open",
     };
     let status = str_arg(a, "status").unwrap_or_else(|| default_status.into());
+    let reason_arg = str_arg(a, "reason").or_else(|| (status == "declined").then(|| capture.as_ref().and_then(|c| c.evidence.clone())).flatten());
     if !statuses(kind).contains(&status.as_str()) {
         return Err(format!("{status} is not a {kind} status; use one of {}", statuses(kind).join(", ")));
     }
-    if matches!(status.as_str(), "declined" | "parked" | "superseded") && str_arg(a, "reason").is_none() {
+    if NEEDS_REASON.contains(&status.as_str()) && reason_arg.is_none() {
         return Err(format!("status {status} needs a reason"));
     }
+    check_live(kind, &status, str_arg(a, "release").as_deref())?;
+    let replaces = match (kind, str_arg(a, "replaces")) {
+        ("decision", Some(r)) => {
+            let old = find(&brain.store().conn, &r)?.ok_or(format!("no decision {r} to replace"))?;
+            if old.kind != "decision" {
+                return Err(format!("{r} is not a decision"));
+            }
+            Some(old)
+        }
+        (_, Some(_)) => return Err("replaces works with decisions".into()),
+        _ => None,
+    };
     let idem = str_arg(a, "idempotency_key");
     if let Some(k) = &idem {
         if let Some(reply) = idem_reply(&brain.store().conn, k)? {
@@ -659,7 +737,10 @@ fn create_from_args(brain: &Brain, who: &Ident, a: &Value, kind: &str) -> Res<St
     let vec = if kind == "decision" { Some(brain.embed_doc_primary(&title)?) } else { None };
     let now = now_ms();
     let mut store = brain.store();
-    let project = str_arg(a, "project").map(|p| store.resolve_project(&p));
+    let project = str_arg(a, "project")
+        .or_else(|| capture.as_ref().and_then(|c| c.project.clone()))
+        .or_else(|| replaces.as_ref().and_then(|d| d.project.clone()))
+        .map(|p| store.resolve_project(&p));
     let similar = match &vec {
         Some(v) => similar_declined(&store.conn, v, DECLINED_SIM)?,
         None => vec![],
@@ -676,29 +757,50 @@ fn create_from_args(brain: &Brain, who: &Ident, a: &Value, kind: &str) -> Res<St
         );
     }
     let owner = str_arg(a, "owner").or_else(|| (kind == "task").then(|| who.session.clone()).flatten());
+    let links = links_arg(a);
     let n = NewItem {
         kind: kind.into(),
         project,
-        area: str_arg(a, "area"),
+        area: team_arg(a).or_else(|| replaces.as_ref().and_then(|d| d.area.clone())),
         title,
         detail: redact(str_arg(a, "detail")),
         status,
-        reason: redact(str_arg(a, "reason")),
-        source: redact(str_arg(a, "source")),
-        link: str_arg(a, "link"),
-        from_who: str_arg(a, "from"),
+        reason: redact(reason_arg),
+        source: redact(str_arg(a, "source").or_else(|| capture.as_ref().and_then(|c| c.source.clone()))),
+        link: (!links.is_empty()).then(|| links.join("\n")),
+        from_who: str_arg(a, "from").or_else(|| capture.as_ref().and_then(|c| c.from_who.clone())),
         suggested_by: str_arg(a, "suggested_by").or_else(|| (kind == "decision").then(|| who.label())),
-        decided_by: str_arg(a, "decided_by"),
+        decided_by: str_arg(a, "decided_by").or_else(|| capture.as_ref().map(|_| "user".to_string())),
         owner,
         release: str_arg(a, "release"),
-        evidence: redact(str_arg(a, "evidence")),
+        evidence: redact(str_arg(a, "evidence").or_else(|| capture.as_ref().and_then(|c| c.evidence.clone()))),
         progress: a.get("progress").and_then(Value::as_i64).map(|p| p.clamp(0, 100)),
         now_doing: redact(str_arg(a, "now_doing")),
         eta: a.get("eta").and_then(|v| parse_eta(v, now)),
         embedding: vec.as_ref().map(|v| crate::embed::to_blob(v)),
         ..Default::default()
     };
-    store.tx(|s| insert(&s.conn, who, &n, idem.as_deref(), &extra).map(|(_, r)| r))
+    store.tx(|s| {
+        let (it, mut reply) = insert(&s.conn, who, &n, idem.as_deref(), &extra)?;
+        if let Some(old) = &replaces {
+            if old.status != "superseded" {
+                let c = Change {
+                    status: Some("superseded".into()),
+                    reason: Some(format!("replaced by {}", it.short)),
+                    superseded_by: Some(it.id.clone()),
+                    ..Default::default()
+                };
+                apply(&s.conn, who, old, &c, None)?;
+                reply.push_str(&format!("\nReplaces {} (now superseded).", old.short));
+            }
+        }
+        if let Some(cap) = &capture {
+            let c = Change { status: Some("confirmed".into()), superseded_by: Some(it.id.clone()), ..Default::default() };
+            apply(&s.conn, who, cap, &c, None)?;
+            reply.push_str(&format!("\nConfirms {}.", cap.short));
+        }
+        Ok(reply)
+    })
 }
 
 pub fn decision_suggest(brain: &Brain, who: &Ident, a: &Value) -> Res<String> {
@@ -722,9 +824,22 @@ pub fn item_update(brain: &Brain, who: &Ident, a: &Value) -> Res<String> {
             return Ok(reply);
         }
     }
-    let c = change_from_args(a, now_ms());
+    let mut c = change_from_args(a, now_ms());
+    let links = links_arg(a);
     store.tx(|s| {
         let it = find(&s.conn, &id)?.ok_or(format!("no item {id}"))?;
+        if let Some(st) = &c.status {
+            check_live(&it.kind, st, c.release.as_deref().or(it.release.as_deref()))?;
+        }
+        if !links.is_empty() {
+            let mut all: Vec<String> = it.link.as_deref().unwrap_or("").lines().map(str::to_string).filter(|l| !l.is_empty()).collect();
+            for l in links {
+                if !all.contains(&l) {
+                    all.push(l);
+                }
+            }
+            c.link = Some(all.join("\n"));
+        }
         apply(&s.conn, who, &it, &c, idem.as_deref()).map(|(_, r)| r)
     })
 }
@@ -741,11 +856,12 @@ fn status_filter<'a>(kind: Option<&str>, f: Option<&'a str>) -> Vec<&'a str> {
         Some("decision") => DECISION_OPEN.to_vec(),
         Some("ask") => vec!["open"],
         Some("task") => vec!["open", "working", "needs", "blocked"],
-        _ => vec!["approved", "building", "in_release", "live", "open", "working", "needs", "blocked"],
+        Some("capture") => vec!["to_confirm"],
+        _ => vec!["approved", "waiting", "building", "in_release", "live", "open", "working", "needs", "blocked"],
     };
     match f.unwrap_or("open") {
         "open" => open,
-        "waiting" => vec!["suggested"],
+        "waiting" => vec!["waiting"],
         "all" => vec![],
         s => vec![s],
     }
@@ -760,7 +876,7 @@ pub fn render_list(rows: &[Item], empty: &str) -> String {
         .map(|d| {
             let mut l = line(d, now);
             if let Some(r) = &d.reason {
-                if matches!(d.status.as_str(), "declined" | "parked" | "superseded") {
+                if NEEDS_REASON.contains(&d.status.as_str()) {
                     l.push_str(&format!(": {}", clip(r, 160)));
                 }
             }
@@ -815,7 +931,7 @@ pub fn audit(store: &mut Store, project: Option<&str>) -> Res<Vec<Flag>> {
         &Filter {
             kind: None,
             project,
-            statuses: vec!["suggested", "approved", "building", "in_release", "open", "working", "needs", "blocked"],
+            statuses: vec!["suggested", "approved", "waiting", "building", "in_release", "open", "working", "needs", "blocked"],
             owner: None,
             area: None,
             areas: Vec::new(),
@@ -845,6 +961,11 @@ pub fn audit(store: &mut Store, project: Option<&str>) -> Res<Vec<Flag>> {
                 }
                 if d.owner.is_none() && now - d.status_at > owner_h * h {
                     push("no_owner", format!("- {} has no owner ({} {}): {t}", d.short, d.status, age(d.status_at, now)));
+                }
+            }
+            ("decision", "waiting") => {
+                if d.owner.is_none() && now - d.status_at > owner_h * h {
+                    push("no_owner", format!("- {} has no owner (waiting {}): {t}", d.short, age(d.status_at, now)));
                 }
             }
             ("ask", "open") => {
@@ -879,8 +1000,13 @@ pub fn resume_sections(store: &mut Store, project: Option<&str>) -> Res<Vec<(Str
     let asks = list_kind(store, "ask", project, &["open"], 8)?;
     let waiting = list_kind(store, "decision", project, &["suggested"], 6)?;
     let declined = list_kind(store, "decision", project, &["declined"], 8)?;
+    let captures = list_kind(store, "capture", project, &["to_confirm"], 6)?;
     Ok(vec![
         ("Needs attention (self-audit):".into(), flags.iter().map(|f| f.line.clone()).collect()),
+        (
+            "To confirm (picked up from conversations; confirm with decision_suggest from_capture, or item_update status dismissed):".into(),
+            captures.iter().map(capture_line).collect(),
+        ),
         ("In progress:".into(), tasks.iter().map(|d| line(d, now)).collect()),
         ("Open approvals (not verified yet):".into(), open.iter().map(|d| line(d, now)).collect()),
         ("Open asks:".into(), asks.iter().map(|d| line(d, now)).collect()),
@@ -901,6 +1027,22 @@ pub fn resume_sections(store: &mut Store, project: Option<&str>) -> Res<Vec<(Str
                 .collect(),
         ),
     ])
+}
+
+/// One capture: what was said, by whom and when.
+pub fn capture_line(c: &Item) -> String {
+    format!(
+        "- {} ({}{}) \"{}\": {}{}",
+        c.short,
+        c.detail.as_deref().unwrap_or("capture"),
+        match c.detail.as_deref() {
+            Some("voice-record") => ", low confidence".to_string(),
+            _ => c.from_who.as_deref().filter(|f| *f != "user").map(|f| format!(" from {f}")).unwrap_or_default(),
+        },
+        clip(c.evidence.as_deref().unwrap_or(""), 80),
+        clip(&c.title, 140),
+        c.link.as_deref().map(|l| format!(" (may replace {l})")).unwrap_or_default()
+    )
 }
 
 pub fn pack_sections(sections: Vec<(String, Vec<String>)>, budget: i64) -> (Vec<String>, i64) {
@@ -941,7 +1083,9 @@ pub fn auto_live(store: &mut Store, who: &Ident, text: &str) -> Res<Option<Strin
     if d.kind != "decision" || !matches!(d.status.as_str(), "approved" | "building" | "in_release") {
         return Ok(None);
     }
-    let change = Change { status: Some("live".into()), evidence: Some(clip(text, 400)), ..Default::default() };
+    // Live needs the release sha: from the save, or already on the item.
+    let Some(release) = release_sha(text).or_else(|| d.release.as_deref().and_then(release_sha)) else { return Ok(None) };
+    let change = Change { status: Some("live".into()), release: Some(release), evidence: Some(clip(text, 400)), ..Default::default() };
     store.tx(|s| {
         let (nd, _) = apply(&s.conn, who, &d, &change, None)?;
         Ok(Some(format!("~ {} {} -> live (from this save)", nd.short, d.status)))

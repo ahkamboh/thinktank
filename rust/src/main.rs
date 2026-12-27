@@ -4,6 +4,7 @@
 //! It is a thin client: the shared daemon (started on demand) holds the
 //! database and the embedding models once for all sessions.
 
+mod capture;
 mod daemon;
 mod embed;
 mod extract;
@@ -17,6 +18,7 @@ mod mcp;
 mod merge;
 mod project;
 mod redact;
+mod report;
 mod setup;
 mod store;
 mod tools;
@@ -43,6 +45,11 @@ usage: thinktank <command>
                        ~/.claude/settings.json (backs it up first)
   hook <event>         run one hook (session-start, prompt, pre-compact, stop);
                        reads Claude Code's hook JSON on stdin
+  capture [on|off]     show, or turn on or off, auto-capture of decisions from
+                       transcripts at the end of each turn (Stop hook)
+  report [--day YYYY-MM-DD] [--json] [--write [--if-missing]]
+                       the report, on demand: late approvals, decisions to
+                       confirm, done per project; --write saves reports/<day>.md
   ingest [options]     read local agent transcripts into memory (opt-in)
                          --dry-run  --file <path>  --limit <n>  --project <p>
   backfill [--space leaf|minilm] [--limit n]
@@ -106,6 +113,8 @@ fn main() {
         Some("call") => call_cmd(&paths, &args[1..]),
         Some("ingest") => ingest::run_cli(&paths, &args[1..]),
         Some("setup") => setup::run_cli(&args[1..]),
+        Some("report") => report::run_cli(&paths, &args[1..]),
+        Some("capture") => capture_cmd(&paths, &args[1..]),
         Some("hook") => hooks::run(&paths, &args[1..]),
         Some("backfill") => backfill_cmd(&paths, &args[1..]),
         Some("check-embeddings") => check_embeddings(&paths, &args[1..]),
@@ -596,6 +605,40 @@ fn tune(paths: &Paths, args: &[String]) -> i32 {
     });
     println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
     0
+}
+
+fn capture_cmd(paths: &Paths, args: &[String]) -> i32 {
+    let brain = match daemon::open_brain(paths) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let conn = &brain.store().conn;
+    match args.first().map(String::as_str) {
+        Some(v @ ("on" | "off")) => match ledger::meta_set(conn, "capture", v) {
+            Ok(()) => {
+                println!("auto-capture is {v}{}", if v == "off" { " (the Stop hook now does nothing; hooks stay installed)" } else { "" });
+                0
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        },
+        None | Some("status") => {
+            let n: i64 = conn
+                .query_row("SELECT COUNT(*) FROM items WHERE kind = 'capture' AND status = 'to_confirm'", [], |r| r.get(0))
+                .unwrap_or(0);
+            println!("auto-capture is {}; {n} to confirm", if capture::enabled(conn) { "on" } else { "off" });
+            0
+        }
+        Some(other) => {
+            eprintln!("unknown capture command {other}; use on, off or status");
+            2
+        }
+    }
 }
 
 fn model_cmd(paths: &Paths, args: &[String]) -> i32 {

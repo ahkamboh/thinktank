@@ -11,10 +11,8 @@ use std::path::PathBuf;
 
 /// Default token budget for what SessionStart injects.
 pub const SESSION_START_BUDGET: i64 = 500;
-/// Reminder at most this often per session on Stop.
-const STOP_EVERY_MS: i64 = 30 * 60_000;
-/// No reminder if the session wrote to thinktank this recently.
-const RECENT_WRITE_MS: i64 = 15 * 60_000;
+/// The Stop hook waits at most this long for the daemon.
+const STOP_WAIT_MS: u64 = 150;
 
 fn budget() -> i64 {
     std::env::var("THINKTANK_HOOK_BUDGET").ok().and_then(|v| v.parse().ok()).unwrap_or(SESSION_START_BUDGET).clamp(100, 4000)
@@ -80,6 +78,35 @@ pub fn session_start_text(paths: &Paths, input: &Value, budget: i64) -> Option<S
     Some(fit(&format!("{head}\n{resume}"), budget))
 }
 
+/// Stop: hand the turn's transcript to the daemon for auto-capture and, if
+/// this session leaves items with no owner or captures to confirm, warn the
+/// user once per change. Never blocks, never starts a daemon.
+fn stop(paths: &Paths, input: &Value) -> Option<Value> {
+    let session = session_of(input);
+    let msg = json!({
+        "op": "capture",
+        "path": input["transcript_path"],
+        "session": session,
+        "transcript_session": input["session_id"],
+        "project": project_for(input),
+    });
+    let v = crate::daemon::request_quick(paths, &msg, STOP_WAIT_MS).ok()?;
+    if v["ok"] != json!(true) || v["enabled"] != json!(true) {
+        return None;
+    }
+    let m = marker(paths, &session, "warned");
+    let Some(text) = crate::capture::warn_text(&v["warn"]) else {
+        let _ = std::fs::remove_file(&m);
+        return None;
+    };
+    if std::fs::read_to_string(&m).ok().as_deref() == Some(text.as_str()) {
+        return None;
+    }
+    let _ = std::fs::create_dir_all(m.parent().unwrap_or(&paths.dir));
+    let _ = std::fs::write(&m, &text);
+    Some(json!({ "systemMessage": text }))
+}
+
 pub fn run(paths: &Paths, args: &[String]) -> i32 {
     let event = args.first().map(String::as_str).unwrap_or("");
     let input = read_input();
@@ -111,36 +138,7 @@ pub fn run(paths: &Paths, args: &[String]) -> i32 {
         "pre-compact" => Some(json!({
             "systemMessage": "thinktank: before this context is compacted, new decisions, approvals, asks and progress should be saved (memory_save, decision_set_status, item_update). The resume comes back after compaction."
         })),
-        "stop" => {
-            if input["stop_hook_active"] == json!(true) {
-                None
-            } else {
-                let session = session_of(&input);
-                let m = marker(paths, &session, "stop");
-                let now = crate::js::now_ms();
-                let last = std::fs::metadata(&m)
-                    .and_then(|x| x.modified())
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_millis() as i64)
-                    .unwrap_or(0);
-                let wrote_recently = client(paths)
-                    .raw(&json!({ "op": "session_writes", "session": session, "since": now - RECENT_WRITE_MS }))
-                    .ok()
-                    .and_then(|v| v["count"].as_i64())
-                    .is_some_and(|n| n > 0);
-                if now - last < STOP_EVERY_MS || wrote_recently {
-                    None
-                } else {
-                    let _ = std::fs::create_dir_all(m.parent().unwrap_or(&paths.dir));
-                    let _ = std::fs::write(&m, b"");
-                    Some(json!({
-                        "decision": "block",
-                        "reason": "thinktank reminder (once): if this session made or changed a decision, approval, ask, status, progress or ETA, record it now with memory_save, decision_set_status, item_update or brain_post. If nothing changed, just stop."
-                    }))
-                }
-            }
-        }
+        "stop" => stop(paths, &input),
         _ => {
             eprintln!("usage: thinktank hook session-start|prompt|pre-compact|stop  (reads the hook JSON on stdin)");
             return 0;

@@ -26,9 +26,9 @@ pub fn allowed(op: &str) -> bool {
     op == "status" || (op.starts_with("ui.") && OPS.contains(&op))
 }
 
-pub const OPS: [&str; 10] = [
+pub const OPS: [&str; 13] = [
     "ui.summary", "ui.projects", "ui.room", "ui.tasks", "ui.timeline", "ui.approvals", "ui.decision", "ui.accounts",
-    "ui.search", "ui.subscribe",
+    "ui.search", "ui.subscribe", "ui.captures", "ui.done", "ui.report",
 ];
 
 const MAX_REPLY: usize = 256 * 1024;
@@ -238,7 +238,39 @@ impl Ctx {
     }
 }
 
-fn decision_mini(d: &Item, flags: &HashMap<String, Vec<&'static str>>, now: i64) -> Value {
+/// Which decision replaces which, by short id (D12), for DecisionMini.
+#[derive(Default)]
+struct Rel {
+    short: HashMap<String, String>,
+    replaces: HashMap<String, Vec<String>>,
+}
+
+impl Rel {
+    fn load(conn: &rusqlite::Connection) -> Rel {
+        let mut rel = Rel::default();
+        let Ok(mut st) = conn.prepare_cached("SELECT id, kind, num, superseded_by FROM items WHERE kind IN ('decision', 'capture')") else { return rel };
+        let rows: Vec<(String, String, i64, Option<String>)> = st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .map(|it| it.filter_map(Result::ok).collect())
+            .unwrap_or_default();
+        for (id, kind, num, _) in &rows {
+            rel.short.insert(id.clone(), format!("{}{num}", if kind == "capture" { 'C' } else { 'D' }));
+        }
+        for (id, kind, _, sb) in &rows {
+            if let (Some(sb), true) = (sb, kind == "decision") {
+                let me = rel.short.get(id).cloned().unwrap_or_default();
+                rel.replaces.entry(sb.clone()).or_default().push(me);
+            }
+        }
+        rel
+    }
+
+    fn short_of(&self, id: &str) -> String {
+        self.short.get(id).cloned().unwrap_or_else(|| id.to_string())
+    }
+}
+
+fn decision_mini(d: &Item, flags: &HashMap<String, Vec<&'static str>>, now: i64, rel: &Rel) -> Value {
     json!({
         "id": d.short,
         "short": clip(&d.title, 40),
@@ -252,6 +284,52 @@ fn decision_mini(d: &Item, flags: &HashMap<String, Vec<&'static str>>, now: i64)
         "flags": flags.get(&d.short).cloned().unwrap_or_default(),
         "progress": d.progress,
         "eta_ms": d.eta,
+        "links": d.link.as_deref().map(|l| l.lines().filter(|x| !x.is_empty()).map(link_json).collect::<Vec<_>>()).unwrap_or_default(),
+        "reason": d.reason.as_deref().map(|r| clip(r, 60)),
+        "sha": d.release.as_deref().and_then(items::release_sha),
+        "replaces": rel.replaces.get(&d.id).cloned().unwrap_or_default(),
+        "replaced_by": d.superseded_by.as_deref().map(|x| rel.short_of(x)),
+    })
+}
+
+/// One link: `{kind (mockup, file, url or commit), href, label}`.
+fn link_json(href: &str) -> Value {
+    let h = href.trim();
+    let lower = h.to_lowercase();
+    let is_sha = h.len() >= 7 && h.len() <= 40 && h.bytes().all(|b| b.is_ascii_hexdigit()) && h.bytes().any(|b| b.is_ascii_digit());
+    let image = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".fig"].iter().any(|x| lower.split(['?', '#']).next().unwrap_or("").ends_with(x));
+    let kind = if is_sha {
+        "commit"
+    } else if lower.contains("mockup") || image {
+        "mockup"
+    } else if lower.starts_with("http://") || lower.starts_with("https://") {
+        "url"
+    } else {
+        "file"
+    };
+    let label = if is_sha {
+        h.chars().take(7).collect::<String>()
+    } else {
+        h.split(['?', '#']).next().unwrap_or(h).trim_end_matches('/').rsplit('/').next().unwrap_or(h).to_string()
+    };
+    json!({ "kind": kind, "href": h, "label": label })
+}
+
+/// A capture for the UI.
+fn capture_json(c: &Item) -> Value {
+    json!({
+        "id": c.short,
+        "statement": c.title,
+        "quote": c.evidence,
+        "guess": c.detail,
+        "confidence": crate::capture::confidence(c.detail.as_deref().unwrap_or("")),
+        "status": c.status,
+        "project": c.project,
+        "session": c.session,
+        "from": c.from_who,
+        "at_ms": c.created_at,
+        "may_replace": c.link,
+        "confirmed_as": c.superseded_by,
     })
 }
 
@@ -509,6 +587,7 @@ pub fn approvals(brain: &Brain, a: &Value) -> Res<Value> {
         totals.insert(s.into(), json!(rows.iter().find(|r| r.0 == s).map(|r| r.1).unwrap_or(0)));
     }
     drop(st);
+    let rel = Rel::load(&store.conn);
     let mut lanes = serde_json::Map::new();
     for s in lane_statuses {
         let f = items::Filter {
@@ -522,11 +601,11 @@ pub fn approvals(brain: &Brain, a: &Value) -> Res<Value> {
             offset: 0,
         };
         let v = items::list(&mut store, &f)?;
-        lanes.insert(s.into(), json!(v.iter().map(|d| decision_mini(d, &flags, now)).collect::<Vec<_>>()));
+        lanes.insert(s.into(), json!(v.iter().map(|d| decision_mini(d, &flags, now, &rel)).collect::<Vec<_>>()));
     }
     let since = start_of_day(now);
-    let today_live = today_count(&store, "live", since, project.as_deref())?;
-    let today_verified = today_count(&store, "verified", since, project.as_deref())?;
+    let today_live = today_count(&store, "live", since, project.as_deref(), owner.as_deref(), &areas)?;
+    let today_verified = today_count(&store, "verified", since, project.as_deref(), owner.as_deref(), &areas)?;
     let count_flag = |name: &str| flags_list.iter().filter(|f| flag_name(f.flag) == name && f.item.starts_with('D')).count();
     let waiting_n = flags_list.iter().filter(|f| f.flag == "waiting").count();
     let oldest_waiting = items::list_kind(&mut store, "decision", project.as_deref(), &["suggested"], 500)?
@@ -542,12 +621,17 @@ pub fn approvals(brain: &Brain, a: &Value) -> Res<Value> {
     }))
 }
 
-fn today_count(store: &Store, status: &str, since: i64, project: Option<&str>) -> Res<i64> {
+/// Decisions that reached `status` since a time, with the same project, owner
+/// and area filters as the lanes and totals.
+fn today_count(store: &Store, status: &str, since: i64, project: Option<&str>, owner: Option<&str>, areas: &[String]) -> Res<i64> {
+    let area_clause = if areas.is_empty() { String::new() } else { format!(" AND area IN ({})", vec!["?"; areas.len()].join(",")) };
+    let mut binds: Vec<rusqlite::types::Value> = vec![status.to_string().into(), since.into(), project.map(str::to_string).into(), owner.map(str::to_string).into()];
+    binds.extend(areas.iter().map(|x| rusqlite::types::Value::from(x.clone())));
     store
         .conn
         .query_row(
-            "SELECT COUNT(*) FROM items WHERE kind = 'decision' AND status = ?1 AND status_at >= ?2 AND (?3 IS NULL OR project = ?3)",
-            params![status, since, project],
+            &format!("SELECT COUNT(*) FROM items WHERE kind = 'decision' AND status = ?1 AND status_at >= ?2 AND (?3 IS NULL OR project = ?3) AND (?4 IS NULL OR owner = ?4){area_clause}"),
+            rusqlite::params_from_iter(binds),
             |r| r.get(0),
         )
         .map_err(e)
@@ -590,10 +674,11 @@ pub fn decision(brain: &Brain, a: &Value) -> Res<Value> {
     drop(st);
     let order = ["suggested", "approved", "building", "in_release", "live", "verified"];
     let steps_done = order.iter().position(|s| *s == d.status).map(|i| i + 1).unwrap_or(0);
+    let rel = Rel::load(&store.conn);
     let mut linked = Vec::new();
     if let Some(sb) = &d.superseded_by {
         if let Some(x) = items::find(&store.conn, sb)? {
-            linked.push(decision_mini(&x, &flags, now));
+            linked.push(decision_mini(&x, &flags, now, &rel));
         }
     }
     let mut st = store
@@ -601,9 +686,9 @@ pub fn decision(brain: &Brain, a: &Value) -> Res<Value> {
         .prepare(&format!("SELECT {ITEM_COLS} FROM items WHERE superseded_by = ? LIMIT 20"))
         .map_err(e)?;
     for x in st.query_map([&d.id], items::row_to_item).map_err(e)?.flatten() {
-        linked.push(decision_mini(&x, &flags, now));
+        linked.push(decision_mini(&x, &flags, now, &rel));
     }
-    let mut mini = decision_mini(&d, &flags, now);
+    let mut mini = decision_mini(&d, &flags, now, &rel);
     mini["title"] = json!(d.title);
     mini["detail"] = json!(d.detail);
     mini["evidence"] = json!(d.evidence);
@@ -681,14 +766,17 @@ pub fn search(brain: &Brain, a: &Value) -> Res<Value> {
     let mut st = store
         .conn
         .prepare(&format!(
-            "SELECT {ITEM_COLS} FROM items WHERE (title LIKE ?1 OR detail LIKE ?1) AND (?2 IS NULL OR project = ?2) ORDER BY status_at DESC LIMIT ?3"
+            "SELECT {ITEM_COLS} FROM items WHERE (title LIKE ?1 OR detail LIKE ?1) AND (?2 IS NULL OR project = ?2)
+               AND kind != 'capture' AND (?4 OR status != 'superseded') ORDER BY status_at DESC LIMIT ?3"
         ))
         .map_err(e)?;
+    let include_replaced = a.get("include_replaced").and_then(Value::as_bool).unwrap_or(false);
+    let rel = Rel::load(&store.conn);
     let decisions: Vec<Value> = st
-        .query_map(params![like, project, limit], items::row_to_item)
+        .query_map(params![like, project, limit, include_replaced], items::row_to_item)
         .map_err(e)?
         .flatten()
-        .map(|d| decision_mini(&d, &HashMap::new(), now))
+        .map(|d| decision_mini(&d, &HashMap::new(), now, &rel))
         .collect();
     Ok(json!({
         "memories": hits.iter().map(|h| {
@@ -698,6 +786,85 @@ pub fn search(brain: &Brain, a: &Value) -> Res<Value> {
         }).collect::<Vec<_>>(),
         "decisions": decisions,
         "took_ms": t0.elapsed().as_millis() as u64,
+    }))
+}
+
+/// The to-confirm queue (or captures in another status).
+pub fn captures(brain: &Brain, a: &Value) -> Res<Value> {
+    let project = str_arg(a, "project");
+    let limit = limit_arg(a, 50);
+    let cursor = cursor_arg(a) as i64;
+    let mut store = brain.reader();
+    let (rows, total) = match str_arg(a, "status") {
+        None | Some("to_confirm") => crate::report::to_confirm(&store.conn, project, limit, cursor)?,
+        Some(st) => {
+            if !items::CAPTURE_STATUSES.contains(&st) {
+                return Err(format!("unknown capture status {st}; use {}", items::CAPTURE_STATUSES.join(", ")));
+            }
+            let f = items::Filter { kind: Some("capture"), project, statuses: vec![st], owner: None, area: None, areas: Vec::new(), limit, offset: cursor };
+            let rows = items::list(&mut store, &f)?;
+            let n = rows.len() as i64;
+            (rows, cursor + n)
+        }
+    };
+    let n = rows.len() as i64;
+    let next = (cursor + n < total).then(|| (cursor + n).to_string());
+    Ok(json!({ "captures": rows.iter().map(capture_json).collect::<Vec<_>>(), "total": total, "next_cursor": next }))
+}
+
+/// What reached its goal on a day, per project.
+pub fn done(brain: &Brain, a: &Value) -> Res<Value> {
+    let now = now_ms();
+    let day = crate::report::parse_day(str_arg(a, "day"), now)?;
+    let mut areas = list_arg(a, "areas")?;
+    if let Some(one) = str_arg(a, "area") {
+        areas.push(one.to_string());
+    }
+    let store = brain.reader();
+    let rows = crate::report::done(&store.conn, &day, str_arg(a, "project"), &areas)?;
+    let mut projects: Vec<(String, Vec<Value>)> = Vec::new();
+    for it in &rows {
+        let p = it.project.clone().unwrap_or_else(|| "(none)".into());
+        let v = json!({ "id": it.short, "kind": it.kind, "short": clip(&it.title, 40), "title": it.title, "status": it.status,
+                        "area": it.area, "owner": it.owner, "release": it.release, "status_ms": it.status_at });
+        match projects.iter_mut().find(|x| x.0 == p) {
+            Some(x) => x.1.push(v),
+            None => projects.push((p, vec![v])),
+        }
+    }
+    Ok(json!({
+        "day": day.name,
+        "projects": projects.into_iter().map(|(p, v)| json!({ "project": p, "items": v })).collect::<Vec<_>>(),
+        "total": rows.len(),
+    }))
+}
+
+/// The daily report's data for a day.
+pub fn report(brain: &Brain, a: &Value) -> Res<Value> {
+    let now = now_ms();
+    let day = crate::report::parse_day(str_arg(a, "day"), now)?;
+    let store = brain.reader();
+    let rel = Rel::load(&store.conn);
+    let late = crate::report::late(&store.conn, now)?;
+    let (caps, n_caps) = crate::report::to_confirm(&store.conn, None, 50, 0)?;
+    let count = |d: &crate::report::Day| -> Res<serde_json::Map<String, Value>> {
+        let mut m = serde_json::Map::new();
+        for it in crate::report::done(&store.conn, d, None, &[])? {
+            let p = it.project.clone().unwrap_or_else(|| "(none)".into());
+            let n = m.get(&p).and_then(Value::as_i64).unwrap_or(0) + 1;
+            m.insert(p, json!(n));
+        }
+        Ok(m)
+    };
+    let prev = crate::report::parse_day(None, day.start - 1)?;
+    Ok(json!({
+        "day": day.name,
+        "generated_ms": now,
+        "late": late.iter().map(|d| decision_mini(d, &HashMap::new(), now, &rel)).collect::<Vec<_>>(),
+        "to_confirm": caps.iter().map(capture_json).collect::<Vec<_>>(),
+        "to_confirm_total": n_caps,
+        "done": count(&day)?,
+        "done_prev": count(&prev)?,
     }))
 }
 
@@ -713,6 +880,9 @@ pub fn handle(brain: &Brain, op: &str, a: &Value) -> Result<Value, String> {
         "ui.decision" => decision(brain, a)?,
         "ui.accounts" => accounts(brain)?,
         "ui.search" => search(brain, a)?,
+        "ui.captures" => captures(brain, a)?,
+        "ui.done" => done(brain, a)?,
+        "ui.report" => report(brain, a)?,
         other => return Err(format!("unknown op {other}")),
     };
     let size = v.to_string().len();
@@ -759,7 +929,7 @@ fn topic_of(push: &str) -> &'static str {
     match push {
         "now.session" | "now.gone" => "now",
         "task.update" => "task",
-        "decision.status" | "ask.update" => "decision",
+        "decision.status" | "ask.update" | "capture.new" | "capture.update" => "decision",
         "audit.flag" => "audit",
         _ => "summary",
     }
@@ -804,14 +974,24 @@ pub fn run_push_loop(brain: Arc<Brain>, bus: Arc<Bus>) {
             }
             if let Ok(ctx) = Ctx::load(&store) {
                 let flags: HashMap<String, Vec<&'static str>> = HashMap::new();
+                let rel = if rows.iter().any(|r| r.2.starts_with("item.")) { Rel::load(&store.conn) } else { Rel::default() };
                 for (_, ts, kind, project, subject, payload) in &rows {
                     if kind.starts_with("item.") {
                         let Some(id) = subject.as_deref().and_then(|s| s.strip_prefix("i:")) else { continue };
                         let Ok(Some(it)) = items::find(&store.conn, id) else { continue };
                         let (ptype, data) = match it.kind.as_str() {
                             "task" => ("task.update", ctx.task_json(&store, &it)),
-                            "ask" => ("ask.update", decision_mini(&it, &flags, now)),
-                            _ => ("decision.status", decision_mini(&it, &flags, now)),
+                            "ask" => ("ask.update", decision_mini(&it, &flags, now, &rel)),
+                            "capture" if kind == "item.create" => ("capture.new", capture_json(&it)),
+                            "capture" => ("capture.update", capture_json(&it)),
+                            _ => {
+                                let mut d = decision_mini(&it, &flags, now, &rel);
+                                if kind == "item.status" {
+                                    let p: Value = serde_json::from_str(payload).unwrap_or(Value::Null);
+                                    d["prev_status"] = p["from"].clone();
+                                }
+                                ("decision.status", d)
+                            }
                         };
                         push(format!("i:{id}"), json!({ "push": ptype, "ts": ts, "project": project, "data": data }));
                     } else if kind == "audit.flag" {

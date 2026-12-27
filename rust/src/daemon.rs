@@ -118,6 +118,10 @@ impl Link {
     /// board when the link closes) or "cli" for one-off calls and hooks
     /// (presence then just expires after now_ttl_minutes).
     fn connect_as(paths: &Paths, mode: &str) -> std::io::Result<Self> {
+        Self::connect_within(paths, mode, Duration::from_secs(120))
+    }
+
+    fn connect_within(paths: &Paths, mode: &str, timeout: Duration) -> std::io::Result<Self> {
         #[cfg(unix)]
         let (s, token) = (Stream::connect(&paths.socket)?, String::new());
         #[cfg(windows)]
@@ -128,7 +132,7 @@ impl Link {
             let token = it.next().unwrap_or("").to_string();
             (Stream::connect(("127.0.0.1", port))?, token)
         };
-        s.set_read_timeout(Some(Duration::from_secs(120)))?;
+        s.set_read_timeout(Some(timeout))?;
         let writer = s.try_clone()?;
         let mut link = Link { reader: BufReader::new(s), writer, next_id: 1 };
         let hello = link.request(&json!({ "op": "hello", "token": token, "version": crate::mcp::SERVER_VERSION, "mode": mode }))?;
@@ -288,6 +292,13 @@ impl Client {
     }
 }
 
+/// One quick request to a running daemon (hooks): never starts one and
+/// gives up after `ms`.
+pub fn request_quick(paths: &Paths, msg: &Value, ms: u64) -> Result<Value, String> {
+    let mut l = Link::connect_within(paths, "cli", Duration::from_millis(ms)).map_err(|e| e.to_string())?;
+    l.request(msg).map_err(|e| e.to_string())
+}
+
 /// One request to a running daemon, without starting one.
 pub fn request_existing(paths: &Paths, msg: &Value) -> Result<Value, String> {
     let mut l = Link::connect(paths).map_err(|e| format!("no daemon running for {} ({e})", paths.db.display()))?;
@@ -307,6 +318,7 @@ struct State {
     calls: AtomicUsize,
     last_activity: AtomicI64,
     token: String,
+    capture: Mutex<std::sync::mpsc::Sender<crate::capture::Job>>,
 }
 
 fn rss_bytes() -> Option<u64> {
@@ -416,6 +428,36 @@ fn handle(state: &State, ident: &mut Ident, msg: &Value) -> Value {
                 "vectors_leaf": mv2,
                 "sqlite": sv,
             }))
+        }
+        "capture" => {
+            // Stop hook: queue the transcript for a background scan and say
+            // what this session leaves open. Answers at once.
+            let (on, warn) = {
+                let r = state.brain.reader();
+                let on = crate::capture::enabled(&r.conn);
+                let sessions: Vec<String> = [&msg["session"], &msg["transcript_session"]]
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                let warn = if on { crate::capture::warn(&r.conn, &sessions).unwrap_or(Value::Null) } else { Value::Null };
+                (on, warn)
+            };
+            if !on {
+                return ok(json!({ "enabled": false }));
+            }
+            let path = msg["path"].as_str().map(std::path::PathBuf::from).filter(|p| p.extension().is_some_and(|x| x == "jsonl") && p.is_file());
+            let queued = path.is_some_and(|path| {
+                let job = crate::capture::Job {
+                    path,
+                    session: msg["session"].as_str().map(str::to_string),
+                    project: msg["project"].as_str().map(str::to_string),
+                };
+                state.capture.lock().unwrap_or_else(|p| p.into_inner()).send(job).is_ok()
+            });
+            state.last_activity.store(crate::js::now_ms(), Ordering::Relaxed);
+            ok(json!({ "enabled": true, "queued": queued, "warn": warn }))
         }
         "session_writes" => {
             // How many thinktank writes a session made since a time (Stop hook).
@@ -573,6 +615,7 @@ pub fn run(paths: &Paths) -> Result<(), String> {
         let (b, u) = (brain.clone(), bus.clone());
         std::thread::spawn(move || crate::ui::run_push_loop(b, u));
     }
+    let (capture_tx, capture_rx) = std::sync::mpsc::channel::<crate::capture::Job>();
     let state = Arc::new(State {
         brain,
         bus,
@@ -582,7 +625,13 @@ pub fn run(paths: &Paths) -> Result<(), String> {
         calls: AtomicUsize::new(0),
         last_activity: AtomicI64::new(crate::js::now_ms()),
         token,
+        capture: Mutex::new(capture_tx),
     });
+    // Auto-capture: one background worker, so hooks never wait on a scan.
+    {
+        let st = state.clone();
+        std::thread::spawn(move || capture_worker(st, capture_rx));
+    }
     eprintln!("[thinktank] daemon {} pid {} on {}", crate::mcp::SERVER_VERSION, std::process::id(), paths.db.display());
 
     // Load the search model now, so the first query is fast.
@@ -616,6 +665,36 @@ pub fn run(paths: &Paths) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn capture_worker(state: Arc<State>, rx: std::sync::mpsc::Receiver<crate::capture::Job>) {
+    while let Ok(first) = rx.recv() {
+        // Several turns may have ended meanwhile: one scan per transcript.
+        let mut jobs = vec![first];
+        while let Ok(j) = rx.try_recv() {
+            if let Some(k) = jobs.iter_mut().find(|k| k.path == j.path) {
+                *k = j;
+            } else {
+                jobs.push(j);
+            }
+        }
+        for job in jobs {
+            state.busy.fetch_add(1, Ordering::SeqCst);
+            let t0 = Instant::now();
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _jobs = ledger::JOBS.lock().unwrap_or_else(|p| p.into_inner());
+                crate::capture::scan(&state.brain, &job)
+            }));
+            state.busy.fetch_sub(1, Ordering::SeqCst);
+            state.last_activity.store(crate::js::now_ms(), Ordering::Relaxed);
+            match r {
+                Ok(Ok(made)) if !made.is_empty() => eprintln!("[thinktank] capture: {} queued to confirm in {}ms", made.join(", "), t0.elapsed().as_millis()),
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => eprintln!("[thinktank] capture failed: {e}"),
+                Err(_) => eprintln!("[thinktank] capture panicked"),
+            }
+        }
+    }
 }
 
 fn housekeeping(state: Arc<State>) {

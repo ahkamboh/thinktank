@@ -568,6 +568,12 @@ impl Store {
         Ok(rows)
     }
 
+    /// The active memory nearest to a vector: (id, cosine).
+    pub fn nearest_active(&mut self, space: Space, vec: &[f32]) -> Res<Option<(i64, f64)>> {
+        let scope = Some(Scope { clause: "status = 'active'".into(), params: vec![] });
+        Ok(self.knn(space, vec, 1, &scope)?.into_iter().next().map(|(id, d)| (id, distance_to_cosine(d))))
+    }
+
     pub fn get_by_id(&self, id: i64) -> Res<Option<Memory>> {
         self.conn
             .query_row(&format!("SELECT {MEM_COLS} FROM memories WHERE id = ?"), [id], row_to_memory)
