@@ -35,7 +35,15 @@ Keys: `schema_version` (`2`), `embed_primary` (the model used for search: `minil
 ```sql
 CREATE VIRTUAL TABLE IF NOT EXISTS memories_vec2 USING vec0(embedding float[768]);
 ```
-rowid = `memories.id`. Filled on every save and backfilled in the background for rows that lack a vector (for example rows v1.0.0 wrote). The model in it is named in `tt_meta.vec2_model`. Queries are embedded with the model's query prompt and documents without it. `memories_vec` stays as it is until v1.1 also reads `memories_vec2`, so going back costs nothing.
+rowid = `memories.id`. Filled on every save and backfilled in the background for rows that lack a vector (for example rows v1.0.0 wrote). The model in it is named in `tt_meta.vec2_model`. `memories_vec` stays as it is until v1.1 also reads `memories_vec2`, so going back costs nothing.
+
+**The model, exactly** (v1.1 must reproduce these vectors):
+- `MongoDB/mdbr-leaf-ir` at revision `4262131b32c3182bd06e67e92ae69d7bd66e0c5c`, Apache-2.0, from Hugging Face, stored in `~/.thinktank/models/MongoDB/mdbr-leaf-ir/`. SHA-256 of the files: `model.safetensors` 82691b5531ec8323546aa2246f8a5de073aff3bd0d7d98bec0619d2e51ee1297, `onnx/model.onnx` 9546f40fdbf194103951b7dd3bbf82a14489cab8cc55e9540c13f1dce957573f, `onnx/model.onnx_data` c509bc3c7759c3d851cf610b02b47908e5456f334c19743fa74b1a4cee8fdc27, `2_Dense/model.safetensors` b3e7c0e1ef65e39a5ef1ca3bc5e4aef5feafb6e204bd161503145ed062f12c69.
+- The tokenizer is identical to all-MiniLM-L6-v2's (BERT uncased WordPiece, truncated at 512 tokens).
+- The encoder is 6-layer BERT, 384 wide. Mean pooling over all tokens, then the Dense layer `2_Dense` (384 to 768, with bias, identity activation), then L2 normalization. This equals the ONNX graph's `sentence_embedding` output.
+- **Queries** get the prompt `Represent this sentence for searching relevant passages: ` (with the trailing space) prepended. **Stored texts get no prompt.**
+- The v2 encoder matches the official ONNX graph to cosine 0.9999999999986 or better on 354 real texts and queries.
+- Thresholds (cosine, tuned on the real store): dedupe 0.96, conflict floor 0.53, search floor 0.33, related floor 0.36. MiniLM's are 0.92, 0.40, 0.25 and 0.30.
 
 ### `events`: the append-only log
 ```sql
@@ -60,42 +68,59 @@ CREATE TRIGGER IF NOT EXISTS events_append_only_d BEFORE DELETE ON events
 ```
 Every save and every status change is one event, written in the same transaction as the table rows it affects. The other tables are projections of the log. Rows written before the log existed, or by v1.0.0, have no events, and `memories` stays the record for those. A write that carries an `idempotency_key` that's already in the log is not applied again. The caller gets the first result back.
 
-Event types: `memory.insert` (memory id, kind, text, source, tool), `memory.observe`, `memory.supersede` (active, old, topic), `decision.create`, `decision.status` (from, to, reason, release, evidence), `now.task`, `now.ask`, `now.handoff`, `now.answer`, `now.done`, `ingest.file` (path, byte range, counts), `audit.flag` (decision, flag).
+Event types: `memory.insert` (memory id, kind, text, source, tool), `memory.observe`, `memory.supersede` (active, old, topic), `memory.save` (the reply, for idempotency), `item.create`, `item.status`, `item.eta`, `item.progress`, `item.update`, `item.reply`, `now.task`, `now.ask`, `now.handoff`, `now.note`, `now.answer`, `now.done`, `ingest.file` (path, byte range, counts), `audit.flag` (item, flag).
 
-### `decisions`: suggestions, approvals and their release state
+### `items`: decisions, asks and tasks
 ```sql
-CREATE TABLE IF NOT EXISTS decisions (
-  id            TEXT PRIMARY KEY,     -- ULID
-  num           INTEGER NOT NULL UNIQUE,  -- short number, shown as D<num>
-  project       TEXT,
-  title         TEXT NOT NULL,        -- one line: what was suggested or approved
-  detail        TEXT,
-  status        TEXT NOT NULL,
-  reason        TEXT,                 -- why declined, parked or superseded
-  source        TEXT,                 -- ledger row, mockup path, message
-  suggested_by  TEXT,
-  decided_by    TEXT,
-  owner         TEXT,                 -- session that builds it
-  release       TEXT,
-  evidence      TEXT,
-  superseded_by TEXT,                 -- decisions.id
+CREATE TABLE IF NOT EXISTS items (
+  id TEXT PRIMARY KEY,                -- ULID
+  num INTEGER NOT NULL UNIQUE,        -- one sequence; shown as D12 (decision), A3 (ask), T7 (task)
+  kind TEXT NOT NULL,                 -- decision | ask | task
+  project TEXT, area TEXT,
+  title TEXT NOT NULL, detail TEXT,
+  status TEXT NOT NULL,
+  reason TEXT,                        -- why declined, parked, superseded or dropped
+  source TEXT, link TEXT,             -- ledger row, mockup path, slack/discord/mail/ticket and its link
+  from_who TEXT,                      -- asks: who asked
+  suggested_by TEXT, decided_by TEXT,
+  owner TEXT,                         -- a session id, an agent, or a person's name
+  release TEXT, evidence TEXT,
+  superseded_by TEXT,                 -- items.id
+  progress INTEGER,                   -- 0-100
+  now_doing TEXT,
+  started_at INTEGER, eta INTEGER, done_at INTEGER, last_progress_at INTEGER,
+  ext_id TEXT,                        -- importer row id ("tracker:L12", "v1-ask:<memory id>"); unique
   agent TEXT, app TEXT, session TEXT, parent TEXT,   -- lineage of whoever created it
-  embedding     BLOB,                 -- title vector (primary model), for "already declined?" checks
-  created_at    INTEGER NOT NULL,
-  updated_at    INTEGER NOT NULL,
-  status_at     INTEGER NOT NULL,     -- when the status last changed
-  decided_at    INTEGER
+  embedding BLOB,                     -- decisions: title vector, for the "already declined?" check
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+  status_at INTEGER NOT NULL,         -- when the status last changed
+  decided_at INTEGER
 );
-CREATE INDEX IF NOT EXISTS idx_decisions_project_status ON decisions(project, status);
+CREATE INDEX IF NOT EXISTS idx_items_project ON items(project, kind, status);
+CREATE INDEX IF NOT EXISTS idx_items_owner ON items(owner);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_items_ext ON items(ext_id) WHERE ext_id IS NOT NULL;
 ```
-Lifecycle: `suggested`, then `approved` / `declined` (with a reason) / `superseded`. An approved item moves on through `building`, `in_release`, `live` and `verified`. Any open item can be `parked` with a reason. Open means approved, building, in_release or live, so not yet verified. Waiting means suggested. Declined items appear in every resume so no agent proposes them again.
+Statuses by kind:
+- **decision:** `suggested`, then `approved` / `declined` (with a reason) / `superseded`. An approved decision moves on through `building`, `in_release`, `live` and `verified`. Any open item can be `parked` with a reason. Open means approved, building, in_release or live, so not yet verified. Declined items appear in every resume so no agent proposes them again.
+- **ask:** `open`, `answered`, `done`, `stale`.
+- **task:** `open`, `working`, `needs` (needs the user), `blocked`, `done`, `dropped`. Progress 100 marks a task done.
+
+Every change is an event. `item.create` holds the first values, including the first ETA. `item.status` holds from and to. `item.eta` holds from, to, `moved` (earlier, later or set) and the reason. `item.progress` holds from and to. `item.update` covers the other fields. So an item's history and the timeline come from the log. The self-audit flags:
+- approved but not live past `audit_approved_hours` (48);
+- stuck in building past `audit_building_hours` (24);
+- no owner past `audit_owner_hours` (2);
+- a suggestion waiting past `audit_waiting_hours` (24);
+- an ask open past `audit_ask_hours` (24);
+- anything past its ETA and not done;
+- working with no progress for `audit_progress_hours` (4).
 
 ### `now_sessions` and `now_notes`: the live board
 ```sql
 CREATE TABLE IF NOT EXISTS now_sessions (
   session TEXT PRIMARY KEY, parent TEXT, agent TEXT, app TEXT,
   project TEXT, task TEXT, cwd TEXT, pid INTEGER,
-  started_at INTEGER NOT NULL, last_seen INTEGER NOT NULL, expires_at INTEGER NOT NULL
+  started_at INTEGER NOT NULL, last_seen INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+  state TEXT                            -- working | needs | blocked | idle | done (set by brain_post)
 );
 CREATE TABLE IF NOT EXISTS now_notes (
   id TEXT PRIMARY KEY,                 -- ULID

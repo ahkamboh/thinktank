@@ -51,8 +51,9 @@ impl Thresholds {
         match s {
             // The Node version's values.
             Space::MiniLm => Thresholds { dedupe: 0.92, conflict_min: 0.4, search_min: 0.25, related_min: 0.3 },
-            // Re-tuned on the real store (see rust/PARITY.md).
-            Space::Leaf => Thresholds { dedupe: 0.92, conflict_min: 0.4, search_min: 0.25, related_min: 0.3 },
+            // mdbr-leaf-ir scores everything higher; these match MiniLM's cut-offs
+            // by quantile on the real store (`thinktank tune`, rust/PARITY.md).
+            Space::Leaf => Thresholds { dedupe: 0.96, conflict_min: 0.53, search_min: 0.33, related_min: 0.36 },
         }
     }
 }

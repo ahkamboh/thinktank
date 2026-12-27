@@ -8,6 +8,8 @@ mod daemon;
 mod embed;
 mod extract;
 mod format;
+mod hooks;
+mod items;
 mod ingest;
 mod js;
 mod ledger;
@@ -18,6 +20,7 @@ mod redact;
 mod setup;
 mod store;
 mod tools;
+mod ui;
 
 use daemon::{Client, Paths};
 use serde_json::{json, Value};
@@ -35,6 +38,11 @@ usage: thinktank <command>
   call <tool> [json]   call one tool through the daemon and print the reply
   setup --claude|--cursor|--codex|--claude-desktop [--config f] [--dry-run]
                        point a client's MCP config at this binary (backs it up first)
+  setup --hooks [--with-prompt] [--config f] [--dry-run] | --remove-hooks
+                       add (or remove) thinktank's Claude Code hooks in
+                       ~/.claude/settings.json (backs it up first)
+  hook <event>         run one hook (session-start, prompt, pre-compact, stop);
+                       reads Claude Code's hook JSON on stdin
   ingest [options]     read local agent transcripts into memory (opt-in)
                          --dry-run  --file <path>  --limit <n>  --project <p>
   backfill [--space leaf|minilm] [--limit n]
@@ -45,6 +53,11 @@ usage: thinktank <command>
                        ranked ids and scores as JSON (parity diagnostics)
   debug-rank <queries.json> <out.json> [--space s]
                        the same for a list of queries, plus FTS-only rows
+  import-tracker <file.jsonl> --project p [--user name]
+                       import an approval tracker (idempotent by row id;
+                       re-running updates changed rows)
+  import-v1-asks       turn v1 'ASK source | from | what | owner | status'
+                       memories into ask items (idempotent)
   model [minilm|leaf]  show or set the model searches use (tt_meta.embed_primary);
                        running daemons pick it up on their next call
   tune [--sample n]    compare similarity distributions of the two models and
@@ -93,13 +106,17 @@ fn main() {
         Some("call") => call_cmd(&paths, &args[1..]),
         Some("ingest") => ingest::run_cli(&paths, &args[1..]),
         Some("setup") => setup::run_cli(&args[1..]),
+        Some("hook") => hooks::run(&paths, &args[1..]),
         Some("backfill") => backfill_cmd(&paths, &args[1..]),
         Some("check-embeddings") => check_embeddings(&paths, &args[1..]),
         Some("debug-search") => debug_search(&paths, &args[1..]),
         Some("debug-rank") => debug_rank(&paths, &args[1..]),
         Some("debug-text") => debug_text(&args[1..]),
         Some("tune") => tune(&paths, &args[1..]),
+        Some("debug-embed") => debug_embed(&paths, &args[1..]),
         Some("model") => model_cmd(&paths, &args[1..]),
+        Some("import-tracker") => import_cmd(&paths, &args[1..], true),
+        Some("import-v1-asks") => import_cmd(&paths, &args[1..], false),
         Some("version") | Some("--version") | Some("-V") => {
             println!("thinktank {}", mcp::SERVER_VERSION);
             0
@@ -621,6 +638,73 @@ fn model_cmd(paths: &Paths, args: &[String]) -> i32 {
         Some(other) => {
             eprintln!("unknown model {other}; use minilm or leaf");
             2
+        }
+    }
+}
+
+/// Parity helper: embeddings for a list of texts (documents, or queries
+/// with `--query`), as JSON arrays.
+fn debug_embed(paths: &Paths, args: &[String]) -> i32 {
+    let (Some(ip), Some(op)) = (args.first(), args.get(1)) else {
+        eprintln!("usage: thinktank debug-embed <in.json> <out.json> [--space s] [--query]");
+        return 2;
+    };
+    let space = space_arg(args).unwrap_or(Space::MiniLm);
+    let query = args.iter().any(|a| a == "--query");
+    let dir = match space {
+        Space::MiniLm => paths.minilm_dir(),
+        Space::Leaf => paths.leaf_dir(),
+    };
+    let emb = match embed::Embedder::load(&dir) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let texts: Vec<String> = std::fs::read_to_string(ip).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    let t0 = std::time::Instant::now();
+    let out: Vec<Vec<f32>> = texts.iter().map(|t| if query { emb.embed_query(t) } else { emb.embed(t) }).collect();
+    eprintln!("{} texts in {:.1}s, dim {}", texts.len(), t0.elapsed().as_secs_f64(), emb.dim());
+    match std::fs::write(op, serde_json::to_string(&out).unwrap_or_default()) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+fn import_cmd(paths: &Paths, args: &[String], tracker: bool) -> i32 {
+    let brain = match daemon::open_brain(paths) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let r = if tracker {
+        let Some(file) = args.first() else {
+            eprintln!("usage: thinktank import-tracker <file.jsonl> --project <p> [--user <name>]");
+            return 2;
+        };
+        let Some(project) = arg_after(args, "--project") else {
+            eprintln!("usage: thinktank import-tracker <file.jsonl> --project <p> [--user <name>]");
+            return 2;
+        };
+        let user = arg_after(args, "--user").or_else(|| std::env::var("THINKTANK_USER").ok()).unwrap_or_else(|| "user".into());
+        items::import_tracker(&brain, std::path::Path::new(file), &project, &user)
+    } else {
+        items::import_v1_asks(&brain)
+    };
+    match r {
+        Ok(rep) => {
+            println!("{}", serde_json::to_string(&rep).unwrap_or_default());
+            0
+        }
+        Err(e) => {
+            eprintln!("import failed: {e}");
+            1
         }
     }
 }

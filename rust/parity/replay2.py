@@ -25,7 +25,7 @@ for (_, text, kind, project, source, tool) in picked[:100]:
     saves.append({"text": text, "kind": kind, "project": project, "source": source, "tool": tool})
 for i, (_, text, kind, project, source, tool) in enumerate(picked[100:]):
     saves.append({"text": f"{text} (revision {i + 7}.{i + 3})", "kind": kind, "project": project, "source": source, "tool": tool})
-subjects = ["the billing service", "the auth module", "the landing page", "the CRM worker", "the payouts API", "the support chat", "the copier", "the release train", "the dashboard", "the email studio"]
+subjects = ["the billing service", "the auth module", "the landing page", "the search worker", "the reports API", "the help widget", "the sync job", "the release train", "the dashboard", "the email sender"]
 choices = [("Postgres", "MySQL"), ("pnpm", "npm"), ("Tailwind", "plain CSS"), ("JWT", "sessions"), ("Redis", "Memcached"), ("Vercel", "Netlify"), ("TypeScript", "JavaScript"), ("BullMQ", "cron jobs"), ("Stripe", "Paddle"), ("SQLite", "DynamoDB")]
 for i in range(30):
     subj = subjects[i % 10]
@@ -43,7 +43,7 @@ node = par.node_server(rn)
 n = [node.call("memory_save", args_of(s))[0] for s in saves]
 n_stats = node.call("memory_stats", {})[0]
 node.close()
-rust = par.rust_server(rs)
+rust = par.rust_server(rs, os.environ.get("REPLAY_SPACE", "minilm"))
 r = [rust.call("memory_save", args_of(s))[0] for s in saves]
 r_stats = rust.call("memory_stats", {})[0]
 rust.close()
@@ -59,5 +59,5 @@ res = {
     "final_stats_identical": n_stats.split("\n")[1:] == r_stats.split("\n")[1:],
 }
 json.dump([(i, a, b) for i, (a, b) in enumerate(zip(n, r)) if a != b], open(os.path.join(WORK, "replay2_diffs.json"), "w"))
-json.dump(res, open(os.path.join(WORK, "replay2.json"), "w"), indent=1)
+json.dump(res, open(os.path.join(WORK, "replay2_%s.json" % os.environ.get("REPLAY_SPACE", "minilm")), "w"), indent=1)
 print(json.dumps(res, indent=1))

@@ -260,6 +260,10 @@ impl Client {
         let _ = self.send(&json!({ "op": "warm" }));
     }
 
+    pub fn raw(&self, msg: &Value) -> Result<Value, String> {
+        self.send(msg)
+    }
+
     pub fn call(&self, tool: &str, args: &Value) -> Result<String, String> {
         let v = self.send(&json!({ "op": "call", "tool": tool, "args": args }))?;
         if v["ok"] == json!(true) {
@@ -281,7 +285,8 @@ pub fn request_existing(paths: &Paths, msg: &Value) -> Result<Value, String> {
 // ---------------------------------------------------------------------------
 
 struct State {
-    brain: Brain,
+    brain: Arc<Brain>,
+    bus: Arc<crate::ui::Bus>,
     started: Instant,
     clients: AtomicUsize,
     busy: AtomicUsize,
@@ -398,6 +403,20 @@ fn handle(state: &State, ident: &mut Ident, msg: &Value) -> Value {
                 "sqlite": sv,
             }))
         }
+        "session_writes" => {
+            // How many thinktank writes a session made since a time (Stop hook).
+            let n: i64 = state
+                .brain
+                .reader()
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM events WHERE session = ? AND ts >= ? AND (type LIKE 'memory.%' OR type LIKE 'item.%' OR type = 'now.task')",
+                    rusqlite::params![msg["session"].as_str().unwrap_or(""), msg["since"].as_i64().unwrap_or(0)],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            ok(json!({ "count": n }))
+        }
         "shutdown" => {
             eprintln!("[thinktank] shutdown requested");
             std::thread::spawn(|| {
@@ -411,11 +430,12 @@ fn handle(state: &State, ident: &mut Ident, msg: &Value) -> Value {
 }
 
 fn serve_conn(state: Arc<State>, stream: Stream) {
-    let writer = match stream.try_clone() {
-        Ok(w) => w,
-        Err(_) => return,
+    let Ok(writer) = stream.try_clone() else { return };
+    let writer = Arc::new(Mutex::new(writer));
+    let write = |w: &Mutex<Stream>, v: &Value| -> bool {
+        let mut g = w.lock().unwrap_or_else(|p| p.into_inner());
+        writeln!(g, "{v}").and_then(|_| g.flush()).is_ok()
     };
-    let mut writer = writer;
     let mut reader = BufReader::new(stream);
     let mut ident = Ident::default();
     let mut line = String::new();
@@ -425,12 +445,14 @@ fn serve_conn(state: Arc<State>, stream: Stream) {
     }
     let hello: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
     let good = hello["op"] == "hello" && (state.token.is_empty() || hello["token"].as_str() == Some(state.token.as_str()));
+    // A UI connection is read-only: ui.* and status, nothing else.
+    let ui_role = hello["role"] == "ui";
     let reply = if good {
-        json!({ "id": hello["id"], "ok": true, "version": crate::mcp::SERVER_VERSION, "pid": std::process::id() })
+        json!({ "id": hello["id"], "ok": true, "version": crate::mcp::SERVER_VERSION, "pid": std::process::id(), "role": if ui_role { "ui" } else { "agent" } })
     } else {
         json!({ "id": hello["id"], "ok": false, "error": "bad hello" })
     };
-    if writeln!(writer, "{reply}").is_err() || !good {
+    if !write(&writer, &reply) || !good {
         return;
     }
     state.clients.fetch_add(1, Ordering::SeqCst);
@@ -444,15 +466,51 @@ fn serve_conn(state: Arc<State>, stream: Stream) {
             Ok(v) => v,
             Err(_) => continue,
         };
-        let resp = handle(&state, &mut ident, &msg);
-        if writeln!(writer, "{resp}").is_err() {
+        let op = msg["op"].as_str().unwrap_or("").to_string();
+        let resp = if op.starts_with("ui.") || (ui_role && op == "status") {
+            if ui_role && !crate::ui::allowed(&op) {
+                json!({ "id": msg["id"], "ok": false, "error": "read-only" })
+            } else if op == "ui.subscribe" {
+                let topics: Vec<String> = msg["topics"]
+                    .as_array()
+                    .map(|t| t.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                    .unwrap_or_else(|| ["now", "task", "decision", "audit", "summary"].iter().map(|s| s.to_string()).collect());
+                let rx = state.bus.subscribe(topics);
+                let w = writer.clone();
+                std::thread::spawn(move || {
+                    for m in rx {
+                        let mut g = w.lock().unwrap_or_else(|p| p.into_inner());
+                        if writeln!(g, "{m}").and_then(|_| g.flush()).is_err() {
+                            break;
+                        }
+                    }
+                });
+                json!({ "id": msg["id"], "ok": true, "data": { "subscribed": true } })
+            } else if op == "status" {
+                let mut v = handle(&state, &mut ident, &msg);
+                v["data"] = v.clone();
+                v
+            } else {
+                match crate::ui::handle(&state.brain, &op, &msg) {
+                    Ok(data) => json!({ "id": msg["id"], "ok": true, "data": data }),
+                    Err(err) => json!({ "id": msg["id"], "ok": false, "error": err }),
+                }
+            }
+        } else if ui_role {
+            json!({ "id": msg["id"], "ok": false, "error": "read-only" })
+        } else {
+            handle(&state, &mut ident, &msg)
+        };
+        if !write(&writer, &resp) {
             break;
         }
     }
     state.clients.fetch_sub(1, Ordering::SeqCst);
     state.last_activity.store(crate::js::now_ms(), Ordering::Relaxed);
-    let s = state.brain.store();
-    let _ = ledger::leave(&s.conn, &ident);
+    if !ui_role {
+        let s = state.brain.store();
+        let _ = ledger::leave(&s.conn, &ident);
+    }
 }
 
 fn exe_stamp() -> Option<std::time::SystemTime> {
@@ -493,8 +551,15 @@ pub fn run(paths: &Paths) -> Result<(), String> {
     #[cfg(unix)]
     let token = String::new();
 
+    let brain = Arc::new(brain);
+    let bus = Arc::new(crate::ui::Bus::default());
+    {
+        let (b, u) = (brain.clone(), bus.clone());
+        std::thread::spawn(move || crate::ui::run_push_loop(b, u));
+    }
     let state = Arc::new(State {
         brain,
+        bus,
         started: Instant::now(),
         clients: AtomicUsize::new(0),
         busy: AtomicUsize::new(0),
@@ -525,7 +590,11 @@ pub fn run(paths: &Paths) -> Result<(), String> {
         match conn {
             Ok(s) => {
                 let st = state.clone();
-                std::thread::spawn(move || serve_conn(st, s));
+                // Small stacks: hundreds of idle agent links stay cheap.
+                let spawned = std::thread::Builder::new().stack_size(512 * 1024).spawn(move || serve_conn(st, s));
+                if let Err(e) = spawned {
+                    eprintln!("[thinktank] could not start a connection thread: {e}");
+                }
             }
             Err(e) => eprintln!("[thinktank] accept failed: {e}"),
         }

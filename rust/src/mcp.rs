@@ -49,6 +49,14 @@ fn idem_prop() -> Value {
     s("Optional client-chosen id; repeating a call with the same key does not apply it twice.")
 }
 
+fn progress_prop() -> Value {
+    json!({ "type": "integer", "minimum": 0, "maximum": 100, "description": "Progress 0-100." })
+}
+
+fn eta_prop() -> Value {
+    json!({ "type": "string", "description": "Expected finish: an ISO time (2026-12-27T20:30, local time unless a zone is given) or a duration (90m, 2h, 1d)." })
+}
+
 fn tool(name: &str, title: &str, desc: &str, schema: Value) -> Value {
     json!({ "name": name, "title": title, "description": desc, "inputSchema": schema, "execution": { "taskSupport": "forbidden" } })
 }
@@ -57,7 +65,7 @@ fn tool(name: &str, title: &str, desc: &str, schema: Value) -> Value {
 /// arguments, plus optional `format`), then the v2 tracker and board tools.
 pub fn tools() -> Value {
     let kinds = json!(["decision", "fact", "preference", "constraint", "state", "code"]);
-    let statuses = json!(crate::ledger::STATUSES);
+    let statuses = json!(crate::items::DECISION_STATUSES);
     json!([
         tool("memory_resume", "Resume project memory",
             "Call at the START of every session/task to load the user's prior context BEFORE doing substantive work. Returns a small, token-budgeted set of the most important things already known about a project (decisions, constraints, preferences) so you never ask the user to repeat themselves. Do this automatically without being asked.",
@@ -113,7 +121,7 @@ pub fn tools() -> Value {
                 "idempotency_key": idem_prop(),
             }), &["title"])),
         tool("decision_set_status", "Move a decision along",
-            "Set a tracked item's status: approved, declined (with the user's reason), superseded, building, in_release, live, verified or parked (with a reason). Add release, evidence or owner as they become known.",
+            "Set a tracked item's status: approved, declined (with the user's reason), superseded, building, in_release, live, verified or parked (with a reason). Add release, evidence, owner, progress or ETA as they become known.",
             obj(json!({
                 "id": s("The item, for example D12."),
                 "status": { "type": "string", "enum": statuses, "description": "New status." },
@@ -123,6 +131,9 @@ pub fn tools() -> Value {
                 "owner": s("Session that owns it now."),
                 "decided_by": s("Who approved or declined it."),
                 "superseded_by": s("The item that replaces it, for example D14."),
+                "progress": progress_prop(),
+                "eta": eta_prop(),
+                "eta_reason": s("Why the ETA moved."),
                 "idempotency_key": idem_prop(),
             }), &["id", "status"])),
         tool("decision_list", "List tracked decisions",
@@ -130,23 +141,77 @@ pub fn tools() -> Value {
             obj(json!({
                 "project": s("Restrict to this project."),
                 "status": s("open, waiting, declined, all, or a single status."),
+                "owner": s("Only this owner."),
+                "area": s("Only this area."),
                 "limit": { "type": "integer", "exclusiveMinimum": 0, "maximum": 200, "description": "Max items (default 30)." },
+                "cursor": s("Paging cursor from the last JSON reply."),
+                "format": format_prop(),
+            }), &[])),
+        tool("item_add", "Track a task or an ask",
+            "Track work or a request so nothing is forgotten. kind task: something being worked on (owner defaults to you). kind ask: something a person asked (a teammate on Slack, a vendor, a ticket) or that is assigned to the user (owner: their name). Returns its id, for example T7 or A3.",
+            obj(json!({
+                "kind": { "type": "string", "enum": ["task", "ask", "decision"], "description": "task (default), ask or decision." },
+                "title": s("One line: what it is."),
+                "project": s("Project / repo scope."),
+                "detail": s("Optional longer description."),
+                "status": s("Starting status (task: open or working; ask: open)."),
+                "owner": s("Who owns it: a session id, an agent, or the user's name."),
+                "from": s("For asks: who asked."),
+                "source": s("Where it came from: slack, discord, mail, ticket, a ledger row."),
+                "link": s("Link to the message or ticket."),
+                "area": s("Area, for example CRM or infra."),
+                "progress": progress_prop(),
+                "eta": eta_prop(),
+                "now_doing": s("Short line: what is happening right now."),
+                "idempotency_key": idem_prop(),
+            }), &["title"])),
+        tool("item_update", "Update progress, ETA or status",
+            "Update any tracked item (D, A or T id): progress 0-100 at each real step, ETA (with eta_reason when it moves), now_doing, status, owner, release, evidence. Every change is kept in the item's history.",
+            obj(json!({
+                "id": s("The item, for example T7, A3 or D12."),
+                "progress": progress_prop(),
+                "eta": eta_prop(),
+                "eta_reason": s("Why the ETA moved (finishing early, slipping because...)."),
+                "now_doing": s("Short line: what is happening right now."),
+                "status": s("New status (task: open, working, needs, blocked, done, dropped; ask: open, answered, done, stale; decision statuses)."),
+                "owner": s("New owner."),
+                "release": s("Release it ships in."),
+                "evidence": s("Proof it is done."),
+                "reason": s("Why (for declined, parked, dropped)."),
+                "title": s("Corrected title."),
+                "idempotency_key": idem_prop(),
+            }), &["id"])),
+        tool("item_list", "List tracked items",
+            "List tasks, asks and decisions. status: open (default), all, or one status. Filter by kind, project, owner (the user's name for things assigned to them) or area.",
+            obj(json!({
+                "kind": { "type": "string", "enum": ["task", "ask", "decision"], "description": "Only this kind." },
+                "project": s("Restrict to this project."),
+                "status": s("open, waiting, all, or a single status."),
+                "owner": s("Only this owner."),
+                "area": s("Only this area."),
+                "limit": { "type": "integer", "exclusiveMinimum": 0, "maximum": 200, "description": "Max items (default 30)." },
+                "cursor": s("Paging cursor from the last JSON reply."),
                 "format": format_prop(),
             }), &[])),
         tool("brain_now", "Who is working on what",
-            "The live board for a project (or everything): active sessions and what they are doing, open asks and handoffs between agents, open approvals, and the self-audit's warnings.",
+            "The live board for a project (or everything): active sessions and what they are doing, tasks in progress with progress and ETA, open approvals and asks, asks and handoffs between agents, and the self-audit's warnings.",
             obj(json!({
                 "project": s("Restrict to this project."),
                 "format": format_prop(),
             }), &[])),
         tool("brain_post", "Post to the live board",
-            "kind status: say what you are working on. ask: ask another session (or anyone) something. handoff: leave a note for whoever picks this up. answer or done: close an ask or handoff by its ref (N id).",
+            "kind status: say what you are working on (with title, progress and eta it also tracks your current task). ask: ask another session (or anyone) something. handoff: leave a note for whoever picks this up. answer or done: close an ask or handoff by its ref (N id). heartbeat: just say you are alive during a long job.",
             obj(json!({
-                "kind": { "type": "string", "enum": ["status", "ask", "handoff", "note", "answer", "done"], "description": "What this post is." },
+                "kind": { "type": "string", "enum": ["status", "ask", "handoff", "note", "answer", "done", "heartbeat"], "description": "What this post is." },
                 "text": s("The status, question, note or answer."),
                 "project": s("Project / repo scope."),
+                "title": s("For status: the task's title (starts a new task when it changes)."),
+                "progress": progress_prop(),
+                "eta": eta_prop(),
+                "eta_reason": s("Why the ETA moved."),
+                "state": { "type": "string", "enum": ["working", "needs", "blocked", "idle", "done"], "description": "For status: working, needs (needs the user), blocked, idle or done." },
                 "to": s("Session id the ask is for (optional)."),
-                "ref": s("For answer/done: the N id; for others: a related D id."),
+                "ref": s("For answer/done: the N id; for others: a related item id."),
                 "idempotency_key": idem_prop(),
             }), &["kind"])),
     ])

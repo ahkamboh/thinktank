@@ -20,7 +20,7 @@ pairs = [[texts[i], texts[i + 1]] for i in range(0, len(texts) - 1, 3)]
 pairs += [[rng.choice(texts), rng.choice(texts)] for _ in range(3000)]
 short = [t for t in texts if len(t) <= 240]
 pairs += [[rng.choice(short), rng.choice(short)] for _ in range(5000)]
-projects = sorted({p for _, _, p in rows if p}) + ["Think_Tank", " think-tank ", "fundedroll.landingpage", "ＴＨＩＮＫ"]
+projects = sorted({p for _, _, p in rows if p}) + ["Think_Tank", " think-tank ", "acme.landingpage", "ＴＨＩＮＫ"]
 inp = os.path.join(WORK, "text_in.json")
 json.dump({"texts": texts, "pairs": pairs, "projects": projects}, open(inp, "w"))
 subprocess.run(["/opt/homebrew/bin/node", "--no-warnings=ExperimentalWarning", os.path.join(HERE, "node_text.mjs"), REPO, inp, os.path.join(WORK, "text_node.json")], check=True)

@@ -22,8 +22,10 @@ const cutoff = rows[0].id;
 db.exec('BEGIN IMMEDIATE');
 db.prepare("UPDATE memories SET status = 'active', superseded_by = NULL WHERE superseded_by >= ?").run(cutoff);
 db.prepare('DELETE FROM contradictions WHERE active_id >= ? OR superseded_id >= ?').run(cutoff, cutoff);
+const hasVec2 = db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'memories_vec2'").get() !== undefined;
 for (const r of rows) {
   db.prepare('DELETE FROM memories_vec WHERE rowid = ?').run(BigInt(r.id));
+  if (hasVec2) db.prepare('DELETE FROM memories_vec2 WHERE rowid = ?').run(BigInt(r.id));
   db.prepare('DELETE FROM memories_fts WHERE rowid = ?').run(BigInt(r.id));
 }
 db.prepare('DELETE FROM memories WHERE id >= ?').run(cutoff);

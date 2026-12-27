@@ -33,6 +33,41 @@ Recall@5 on the auto-generated queries was 1.0 for both editions. Those queries 
 
 The transcript was 15 MB, 3,573 lines and 435 turns. Ingest kept 4 durable user statements and recorded 2 approvals: an assistant proposal answered "yes". A second run read nothing new, because it resumes from the stored offset. Tool output, sub-agent prompts, system text and messages relayed from other sessions are skipped. The redactor runs before anything is stored, which the unit tests and the end-to-end check confirm.
 
-## New embedding model
+## New embedding model: MongoDB/mdbr-leaf-ir
 
-Pending the download OK for MongoDB/mdbr-leaf-ir. This section will hold recall@5 for MiniLM against the new model on 50 hand-labeled queries, the backfill time, and the re-tuned thresholds from `thinktank tune`.
+Downloaded from Hugging Face at the pinned revision 4262131b, and every file checked against the repo's SHA-256 or git ids (see SCHEMA.md). All 18,284 memories were re-embedded into `memories_vec2` on a database copy in 640 s (35 ms per row), with the MiniLM vectors kept.
+
+| Check | Result |
+|---|---|
+| Rust encoder against the official ONNX graph (`sentence_embedding`, run in onnxruntime-node), 304 real texts and 4 edge cases (empty, literal [CLS]/[SEP], accents/CJK/emoji, a 1,800-token text) | min cosine **0.9999999999986** |
+| The same for 50 queries with the query prompt | min cosine **0.9999999999985** |
+| 50 hand-labeled paraphrase queries, recall@1 / @5 / @10 | MiniLM 19 / 36 / 44, **new model 24 / 41 / 47** |
+| The same, MRR@10 | MiniLM 0.548, **new model 0.609** |
+| 50 auto-generated queries (the memory's own words), recall@1 / @5 | MiniLM 26 / 50, new model 30 / 48 |
+| Replay of the newest 200 saves, Rust on the new model against Node on MiniLM | **200 / 200 same action** |
+| Merge and supersede replay (210 saves) | **210 / 210 same reply** (100 merged, 50 superseded) |
+
+The new model scores every pair higher than MiniLM does, so its thresholds were re-tuned with `thinktank tune`, which matches MiniLM's cut-offs by quantile on 1,500 real memories:
+
+| | MiniLM | New model |
+|---|---|---|
+| dedupe | 0.92 | 0.96 |
+| conflict floor | 0.40 | 0.53 |
+| search floor | 0.25 | 0.33 |
+| related floor | 0.30 | 0.36 |
+
+Nearest-neighbour cosine p50 is 0.72 for MiniLM and 0.78 for the new model. Unrelated query-to-memory p90 is 0.25 and 0.33. Searches use the new model once `thinktank model leaf` is set. Until then, MiniLM stays the default, so behaviour doesn't change before the switch-over.
+
+## Items, importer and UI API
+
+- `parity/e2e_tracker.py` passes **44 / 44**. On top of the checks above it covers:
+  - asks and tasks: ids, owners, the user's own list;
+  - `brain_post` with progress and ETA tracking the session's task;
+  - ETA moves as events, and the late flag in the resume;
+  - per-kind status checks;
+  - progress 100 finishing a task;
+  - the tracker importer: created, then a no-op on re-run, then an in-place update when a row changes;
+  - status mapping and superseded-by links.
+- A real approval tracker (895 rows: 705 decisions, 190 asks) imports in 0.19 s into a database copy. A second run changes nothing, and the 52 superseded-by links are kept. The importer's test uses only the made-up `parity/sample-tracker.jsonl`.
+- `parity/ui_test.py` passes **22 / 22**: every `ui.*` op answers, and a `ui` connection refuses `call` (memory_save, item_update), `ident`, `warm`, `shutdown` and unknown ops. The database is unchanged afterwards, and a push reaches the UI about 100 ms after an agent's change.
+- Hooks: `session-start` stays within its budget (462 / 500 and 197 / 200 tokens) on the store with the tracker imported. `setup --hooks` and `--remove-hooks` on a copy of a real settings.json kept all 11 existing hook events.

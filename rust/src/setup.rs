@@ -146,41 +146,71 @@ fn pretty(v: &Value, indent: &str) -> String {
 
 /// The config text with `mcpServers.thinktank` set to `entry`.
 pub fn set_json_entry(text: &str, entry: &Value) -> Result<String, String> {
+    set_json_key(text, "mcpServers", "thinktank", entry)
+}
+
+/// The JSON text with `outer.inner` set to `value`; every other byte kept.
+pub fn set_json_key(text: &str, outer: &str, inner: &str, value: &Value) -> Result<String, String> {
     let src = if text.trim().is_empty() { "{}" } else { text };
     serde_json::from_str::<Value>(src).map_err(|e| format!("config is not valid JSON: {e}"))?;
     let b = src.as_bytes();
     let top_at = ws(b, 0);
     let top = entries(b, top_at)?;
-    let out = match top.iter().find(|e| e.key == "mcpServers") {
+    let q = |k: &str| serde_json::to_string(k).unwrap_or_default();
+    let out = match top.iter().find(|e| e.key == outer) {
         Some(ms) if b.get(ms.val_start) == Some(&b'{') => {
             let servers = entries(b, ms.val_start)?;
-            match servers.iter().find(|e| e.key == "thinktank") {
+            match servers.iter().find(|e| e.key == inner) {
                 Some(t) => {
                     let ind = indent_at(src, t.val_start);
-                    format!("{}{}{}", &src[..t.val_start], pretty(entry, &ind), &src[t.val_end..])
+                    format!("{}{}{}", &src[..t.val_start], pretty(value, &ind), &src[t.val_end..])
                 }
                 None => {
                     let ind = format!("{}  ", indent_at(src, ms.val_start));
                     let comma = if servers.is_empty() { "" } else { "," };
                     let at = ms.val_start + 1;
-                    format!("{}\n{ind}\"thinktank\": {}{comma}{}", &src[..at], pretty(entry, &ind), &src[at..])
+                    format!("{}\n{ind}{}: {}{comma}{}", &src[..at], q(inner), pretty(value, &ind), &src[at..])
                 }
             }
         }
-        _ => {
+        Some(_) => return Err(format!("{outer} is not an object")),
+        None => {
             let at = top_at + 1;
             let comma = if top.is_empty() { "" } else { "," };
-            format!(
-                "{}\n  \"mcpServers\": {{\n    \"thinktank\": {}\n  }}{comma}{}",
-                &src[..at],
-                pretty(entry, "    "),
-                &src[at..]
-            )
+            format!("{}\n  {}: {{\n    {}: {}\n  }}{comma}{}", &src[..at], q(outer), q(inner), pretty(value, "    "), &src[at..])
         }
     };
     let check: Value = serde_json::from_str(&out).map_err(|e| format!("edit produced invalid JSON: {e}"))?;
-    if &check["mcpServers"]["thinktank"] != entry {
+    if &check[outer][inner] != value {
         return Err("edit did not land".into());
+    }
+    Ok(out)
+}
+
+/// Settings text with thinktank's hooks added (or, with `remove`, taken out),
+/// keeping every other hook the user has.
+pub fn set_hooks(text: &str, exe: &str, with_prompt: bool, remove: bool) -> Result<String, String> {
+    let mut out = if text.trim().is_empty() { "{}\n".to_string() } else { text.to_string() };
+    let events: Vec<(&str, Value)> = if remove {
+        ["SessionStart", "PreCompact", "Stop", "UserPromptSubmit"].iter().map(|e| (*e, json!([]))).collect()
+    } else {
+        crate::hooks::hook_entries(exe, with_prompt)
+    };
+    for (event, ours) in events {
+        let cur: Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
+        let existing = cur["hooks"][event].as_array().cloned().unwrap_or_default();
+        if remove && existing.is_empty() {
+            continue;
+        }
+        let mut kept: Vec<Value> = existing
+            .into_iter()
+            .filter(|g| !g.to_string().contains(" hook session-start") && !g.to_string().contains(" hook pre-compact")
+                && !g.to_string().contains(" hook stop") && !g.to_string().contains(" hook prompt"))
+            .collect();
+        if let Some(arr) = ours.as_array() {
+            kept.extend(arr.iter().cloned());
+        }
+        out = set_json_key(&out, "hooks", event, &Value::Array(kept))?;
     }
     Ok(out)
 }
@@ -239,6 +269,49 @@ fn backup_and_write(path: &Path, new_text: &str) -> Result<PathBuf, String> {
     Ok(backup)
 }
 
+fn hooks_cli(args: &[String], dry: bool) -> i32 {
+    let remove = args.iter().any(|a| a == "--remove-hooks");
+    let with_prompt = args.iter().any(|a| a == "--with-prompt");
+    let path = args
+        .iter()
+        .position(|a| a == "--config")
+        .and_then(|i| args.get(i + 1))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home().join(".claude").join("settings.json"));
+    let exe = match std::env::current_exe().and_then(|p| p.canonicalize()) {
+        Ok(p) => p.display().to_string(),
+        Err(e) => {
+            eprintln!("cannot find this binary: {e}");
+            return 1;
+        }
+    };
+    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    match set_hooks(&old, &exe, with_prompt, remove) {
+        Err(e) => {
+            eprintln!("{} not changed: {e}", path.display());
+            1
+        }
+        Ok(n) if n == old => {
+            println!("{}: nothing to change", path.display());
+            0
+        }
+        Ok(n) if dry => {
+            println!("would write {}:\n{n}", path.display());
+            0
+        }
+        Ok(n) => match backup_and_write(&path, &n) {
+            Ok(b) => {
+                println!("{} {} thinktank hooks (backup: {})", path.display(), if remove { "no longer has" } else { "now has" }, b.display());
+                0
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        },
+    }
+}
+
 fn desktop_running() -> bool {
     if !cfg!(target_os = "macos") {
         return false;
@@ -252,6 +325,9 @@ fn desktop_running() -> bool {
 
 pub fn run_cli(args: &[String]) -> i32 {
     let dry = args.iter().any(|a| a == "--dry-run" || a == "--print");
+    if args.iter().any(|a| a == "--hooks" || a == "--remove-hooks") {
+        return hooks_cli(args, dry);
+    }
     let explicit = args.iter().position(|a| a == "--config").and_then(|i| args.get(i + 1)).map(PathBuf::from);
     let clients: Vec<&str> = ["claude", "cursor", "codex", "claude-desktop"]
         .into_iter()
@@ -323,6 +399,24 @@ mod tests {
         assert_eq!(v3["x"], true);
         assert_eq!(v3["mcpServers"]["thinktank"], e);
         assert!(set_json_entry("{not json", &e).is_err());
+    }
+
+    #[test]
+    fn hooks_edit_keeps_other_hooks() {
+        let src = "{\n  \"model\": \"x\",\n  \"hooks\": {\n    \"PreToolUse\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"guard\"}]}],\n    \"Stop\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"say done\"}]}]\n  }\n}\n";
+        let added = set_hooks(src, "/bin/tt", false, false).unwrap();
+        let v: Value = serde_json::from_str(&added).unwrap();
+        assert_eq!(v["model"], "x");
+        assert_eq!(v["hooks"]["PreToolUse"][0]["hooks"][0]["command"], "guard");
+        assert_eq!(v["hooks"]["Stop"].as_array().unwrap().len(), 2);
+        assert_eq!(v["hooks"]["SessionStart"][0]["hooks"][0]["command"], "/bin/tt hook session-start");
+        // Idempotent, then removable without touching the user's hooks.
+        assert_eq!(set_hooks(&added, "/bin/tt", false, false).unwrap(), added);
+        let removed: Value = serde_json::from_str(&set_hooks(&added, "/bin/tt", false, true).unwrap()).unwrap();
+        assert_eq!(removed["hooks"]["Stop"].as_array().unwrap().len(), 1);
+        assert_eq!(removed["hooks"]["Stop"][0]["hooks"][0]["command"], "say done");
+        assert_eq!(removed["hooks"]["SessionStart"].as_array().unwrap().len(), 0);
+        assert_eq!(removed["hooks"]["PreToolUse"][0]["hooks"][0]["command"], "guard");
     }
 
     #[test]

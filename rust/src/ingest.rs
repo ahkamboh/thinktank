@@ -82,7 +82,7 @@ fn is_machine_text(t: &str) -> bool {
         || s.starts_with("Base directory for this skill")
 }
 
-fn project_of(cwd: Option<&str>) -> Option<String> {
+pub fn project_of(cwd: Option<&str>) -> Option<String> {
     let p = Path::new(cwd?);
     let mut name = p.file_name()?.to_string_lossy().into_owned();
     // A worktree folder maps to its repo: .../<repo>/.worktrees/<name>.
@@ -363,7 +363,7 @@ pub fn run(brain: &Brain, files: &[(PathBuf, &str)], project_override: Option<&s
             if !approved {
                 args["reason"] = json!(words);
             }
-            ledger::decision_suggest(brain, &who, &args)?;
+            crate::items::decision_suggest(brain, &who, &args)?;
             if *approved {
                 rep.approvals += 1;
             } else {
@@ -491,9 +491,9 @@ mod tests {
         let turns = vec![
             mk("assistant", "The fix is ready.\nWant me to open the PR now?"),
             mk("user", "yes do it"),
-            mk("assistant", "I could also add SMS opt-in to the signup form."),
-            mk("user", "no, SMS costs too much and nobody asked"),
-            mk("user", "We must never send SMS without consent."),
+            mk("assistant", "I could also add a dark mode toggle to the settings page."),
+            mk("user", "no, dark mode can wait until next quarter"),
+            mk("user", "We must never ship on Fridays."),
             mk("user", "my key is sk-ant-REDACTEDREDACTEDREDACTED1 and we decided to rotate it"),
         ];
         let p = plan(&turns);
@@ -501,9 +501,9 @@ mod tests {
         assert!(p.decisions[0].1);
         assert!(p.decisions[0].0.contains("open the PR"));
         assert!(!p.decisions[1].1);
-        assert!(p.decisions[1].2.contains("SMS costs"));
+        assert!(p.decisions[1].2.contains("next quarter"));
         let texts: Vec<String> = p.memories.iter().flat_map(|(_, c)| c.iter().map(|c| c.text.clone())).collect();
-        assert!(texts.iter().any(|t| t.contains("never send SMS")));
+        assert!(texts.iter().any(|t| t.contains("never ship on Fridays")));
         assert!(texts.iter().all(|t| !t.contains("sk-ant-")));
     }
 }

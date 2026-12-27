@@ -376,7 +376,7 @@ pub fn memory_save(brain: &Brain, who: &Ident, a: &Value) -> Res<String> {
     let cands = note_candidates(&safe.text, kind.as_deref());
     let results = ingest(brain, &ev, &cands, who)?;
     let mut reply = summarize(&results);
-    if let Some(line) = ledger::auto_live(&mut brain.store(), who, &safe.text)? {
+    if let Some(line) = crate::items::auto_live(&mut brain.store(), who, &safe.text)? {
         reply.push('\n');
         reply.push_str(&line);
     }

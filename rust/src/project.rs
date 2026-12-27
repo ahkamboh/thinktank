@@ -85,7 +85,7 @@ mod tests {
     fn keys() {
         assert_eq!(project_key("Think_Tank"), "thinktank");
         assert_eq!(project_key(" think-tank "), "thinktank");
-        assert_eq!(project_key("fundedroll.landingpage"), "fundedrolllandingpage");
+        assert_eq!(project_key("acme.landingpage"), "acmelandingpage");
     }
 
     #[test]

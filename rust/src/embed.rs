@@ -581,6 +581,99 @@ impl Model {
         })
     }
 
+    /// Load a BERT encoder from a Hugging Face `model.safetensors`
+    /// (PyTorch layout: Linear weights are [out × in] and get transposed).
+    pub fn load_safetensors(dir: &Path) -> Result<Self, String> {
+        let path = dir.join("model.safetensors");
+        let file = File::open(&path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+        // SAFETY: model files are only read; nothing modifies them while mapped.
+        let map = unsafe { Mmap::map(&file) }.map_err(|e| format!("cannot map model: {e}"))?;
+        if map.len() < 8 {
+            return Err("safetensors file too short".into());
+        }
+        let hl = u64::from_le_bytes(map[..8].try_into().expect("8 bytes")) as usize;
+        let header: serde_json::Value = serde_json::from_slice(map.get(8..8 + hl).ok_or("bad safetensors header")?)
+            .map_err(|e| format!("bad safetensors header: {e}"))?;
+        let data_start = 8 + hl;
+        let cfg: serde_json::Value = std::fs::read_to_string(dir.join("config.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or(serde_json::Value::Null);
+        let heads = cfg["num_attention_heads"].as_u64().unwrap_or(12) as usize;
+        let eps = cfg["layer_norm_eps"].as_f64().unwrap_or(1e-12) as f32;
+        let obj = header.as_object().ok_or("bad safetensors header")?;
+        let entry = |suffix: &str| -> Option<(Vec<usize>, usize, usize, u64)> {
+            let (_, t) = obj.iter().find(|(k, _)| *k == suffix || k.ends_with(&format!(".{suffix}")))?;
+            let shape: Vec<usize> = t["shape"].as_array()?.iter().filter_map(|v| v.as_u64().map(|x| x as usize)).collect();
+            let offs = t["data_offsets"].as_array()?;
+            let a = offs[0].as_u64()? as usize + data_start;
+            let b = offs[1].as_u64()? as usize + data_start;
+            let dtype = match t["dtype"].as_str()? {
+                "F32" => 1,
+                "F16" => 10,
+                _ => return None,
+            };
+            Some((shape, a, b, dtype))
+        };
+        let get = |name: &str| -> Result<(Vec<usize>, Vec<f32>), String> {
+            let (shape, a, b, dt) = entry(name).ok_or(format!("model.safetensors lacks {name}"))?;
+            Ok((shape, decode(map.get(a..b).ok_or("tensor outside file")?, dt)))
+        };
+        let vec_of = |name: &str| get(name).map(|(_, v)| v);
+        let linear = |prefix: &str| -> Result<Linear, String> {
+            let (shape, w) = get(&format!("{prefix}.weight"))?;
+            if shape.len() != 2 {
+                return Err(format!("{prefix}.weight is not a matrix"));
+            }
+            let (out, inp) = (shape[0], shape[1]);
+            let mut t = vec![0f32; inp * out];
+            for o in 0..out {
+                for i in 0..inp {
+                    t[i * out + o] = w[o * inp + i];
+                }
+            }
+            Ok(Linear { w: t, b: vec_of(&format!("{prefix}.bias"))?, inp, out })
+        };
+        let norm = |prefix: &str| -> Result<Norm, String> {
+            Ok(Norm { g: vec_of(&format!("{prefix}.weight"))?, b: vec_of(&format!("{prefix}.bias"))? })
+        };
+        let (wshape, woff, _, wdtype) = entry("embeddings.word_embeddings.weight").ok_or("model lacks word embeddings")?;
+        let hidden = wshape[1];
+        let mut layers = Vec::new();
+        for l in 0.. {
+            let p = format!("encoder.layer.{l}");
+            if entry(&format!("{p}.attention.self.query.weight")).is_none() {
+                break;
+            }
+            layers.push(Layer {
+                q: linear(&format!("{p}.attention.self.query"))?,
+                k: linear(&format!("{p}.attention.self.key"))?,
+                v: linear(&format!("{p}.attention.self.value"))?,
+                o: linear(&format!("{p}.attention.output.dense"))?,
+                ln1: norm(&format!("{p}.attention.output.LayerNorm"))?,
+                up: linear(&format!("{p}.intermediate.dense"))?,
+                down: linear(&format!("{p}.output.dense"))?,
+                ln2: norm(&format!("{p}.output.LayerNorm"))?,
+            });
+        }
+        if layers.is_empty() || hidden % heads != 0 {
+            return Err("model.safetensors is not a BERT encoder this build can run".into());
+        }
+        let pos = vec_of("embeddings.position_embeddings.weight")?;
+        let typ = vec_of("embeddings.token_type_embeddings.weight")?;
+        let ln = norm("embeddings.LayerNorm")?;
+        Ok(Model {
+            word: WordTable { map, off: woff, rows: wshape[0], dtype: wdtype },
+            pos,
+            typ,
+            ln,
+            layers,
+            hidden,
+            heads,
+            eps,
+        })
+    }
+
     pub fn hidden(&self) -> usize {
         self.hidden
     }
@@ -878,7 +971,13 @@ impl Embedder {
         let query_prompt = st_cfg["prompts"]["query"].as_str().unwrap_or("").to_string();
         let dense_path = dir.join("2_Dense").join("model.safetensors");
         let dense = if dense_path.exists() { Some(read_safetensors_linear(&dense_path)?) } else { None };
-        let model = Model::load(dir)?;
+        // Prefer standard safetensors weights when the folder has them (ONNX
+        // exports differ in naming and op fusion); else read the ONNX file.
+        let model = if dir.join("model.safetensors").exists() {
+            Model::load_safetensors(dir)?
+        } else {
+            Model::load(dir)?
+        };
         if let Some(d) = &dense {
             if d.inp != model.hidden() {
                 return Err(format!("Dense layer expects {} inputs, model gives {}", d.inp, model.hidden()));
