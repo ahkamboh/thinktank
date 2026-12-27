@@ -21,6 +21,8 @@ Both editions use this one SQLite file: v1 (Node/TypeScript, with the browser ex
 | `memories_fts` | FTS5 `fts5(text)`, rowid = `memories.id` (unicode61 tokenizer). |
 | `contradictions` | Superseded pairs: `active_id, superseded_id, texts, sources, ts, topic, project`. |
 
+v2 adds one index, `CREATE INDEX IF NOT EXISTS idx_memories_updated ON memories(updated_at)`, so the daemon can tell cheaply whether the memories changed. SQLite keeps it up to date for every writer, and v1.0.0 doesn't need to know about it.
+
 v2 writes these exactly as v1.0.0 does: the same columns, the same provenance JSON (`{"source","tool","model","ts"}` in that order) and the same importance and recency scores. While `compat_v1` is on (the default), v2 also keeps filling `memories_vec` with MiniLM vectors, so v1.0.0 search and dedupe still work on rows v2 wrote.
 
 ## New in v2 (ignored by v1.0.0)

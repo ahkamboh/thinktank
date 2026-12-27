@@ -35,6 +35,12 @@ impl Space {
             Space::Leaf => "leaf",
         }
     }
+    pub fn dim(self) -> usize {
+        match self {
+            Space::MiniLm => EMBED_DIM,
+            Space::Leaf => 768,
+        }
+    }
 }
 
 /// Similarity thresholds, tuned per model (cosine values differ by model).
@@ -220,6 +226,8 @@ fn to_fts_query(query: &str) -> Option<String> {
 struct Scope {
     clause: String,
     params: Vec<String>,
+    active_only: bool,
+    projects: Option<Vec<String>>,
 }
 
 /// An event coming in to be remembered (MemoryEvent).
@@ -261,6 +269,8 @@ pub struct Store {
     alias_stamp: Option<SystemTime>,
     aliases: Aliases,
     project_cache: Option<(Instant, Vec<(String, i64)>)>,
+    /// The daemon's shared vector index and row cache (read connections only).
+    pub accel: Option<std::sync::Arc<crate::vindex::Accel>>,
 }
 
 /// Register sqlite-vec for every connection opened after this call.
@@ -288,6 +298,7 @@ impl Store {
         )
         .map_err(e)?;
         conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS)).map_err(e)?;
+        conn.set_prepared_statement_cache_capacity(64);
         let mut s = Store {
             conn,
             db_path: db_path.to_path_buf(),
@@ -295,6 +306,7 @@ impl Store {
             alias_stamp: None,
             aliases: Aliases::new(),
             project_cache: None,
+            accel: None,
         };
         s.reload_aliases();
         Ok(s)
@@ -307,6 +319,7 @@ impl Store {
         register_vec();
         let conn = Connection::open(db_path).map_err(e)?;
         conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS)).map_err(e)?;
+        conn.set_prepared_statement_cache_capacity(64);
         if let Err(err) = conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;") {
             eprintln!("[thinktank] could not enable WAL ({err}); continuing.");
         }
@@ -317,6 +330,7 @@ impl Store {
             alias_stamp: None,
             aliases: Aliases::new(),
             project_cache: None,
+            accel: None,
         };
         s.init()?;
         s.reload_aliases();
@@ -349,6 +363,7 @@ impl Store {
 
       CREATE INDEX IF NOT EXISTS idx_memories_project ON memories(project);
       CREATE INDEX IF NOT EXISTS idx_memories_status  ON memories(status);
+      CREATE INDEX IF NOT EXISTS idx_memories_updated ON memories(updated_at);
 
       CREATE VIRTUAL TABLE IF NOT EXISTS memories_vec USING vec0(
         embedding float[{EMBED_DIM}]
@@ -495,6 +510,10 @@ impl Store {
             .unwrap_or_else(|| js::trim(project).to_string())
     }
 
+    pub fn alias_path(&self) -> &Path {
+        &self.alias_path
+    }
+
     /// Every stored spelling of a project scope (after aliases).
     pub fn project_variants(&mut self, project: &str) -> Res<Vec<String>> {
         let resolved = self.resolve_project(project);
@@ -531,18 +550,45 @@ impl Store {
         let col = |c: &str| if alias.is_empty() { c.to_string() } else { format!("{alias}.{c}") };
         let mut wh = Vec::new();
         let mut params = Vec::new();
+        let mut projects = None;
         if active_only {
             wh.push(format!("{} = 'active'", col("status")));
         }
         if let Some(p) = project.filter(|p| !js::trim(p).is_empty()) {
             let v = self.project_variants(p)?;
             wh.push(format!("{} IN ({})", col("project"), placeholders(v.len())));
-            params.extend(v);
+            params.extend(v.clone());
+            projects = Some(v);
         }
-        Ok(if wh.is_empty() { None } else { Some(Scope { clause: wh.join(" AND "), params }) })
+        Ok(if wh.is_empty() { None } else { Some(Scope { clause: wh.join(" AND "), params, active_only, projects }) })
     }
 
     fn knn(&mut self, space: Space, vec: &[f32], k: usize, scope: &Option<Scope>) -> Res<Vec<(i64, f64)>> {
+        // Active rows (every search): the in-memory index, when it is ready.
+        if let (Some(a), Some(sc)) = (&self.accel, scope) {
+            if sc.active_only {
+                if let Some(hits) = a.knn(space, vec, k, sc.projects.as_deref()) {
+                    return Ok(hits);
+                }
+            }
+        }
+        self.knn_sqlite(space, vec, k, scope)
+    }
+
+    /// The SQL path's k nearest active rows, optionally only in these
+    /// projects (the index's parity check compares with this).
+    pub fn knn_sql(&mut self, space: Space, vec: &[f32], k: usize, projects: Option<&[String]>) -> Res<Vec<(i64, f64)>> {
+        let mut clause = "status = 'active'".to_string();
+        let mut params = Vec::new();
+        if let Some(ps) = projects {
+            clause.push_str(&format!(" AND project IN ({})", placeholders(ps.len())));
+            params.extend(ps.iter().cloned());
+        }
+        let scope = Some(Scope { clause, params, active_only: true, projects: projects.map(|p| p.to_vec()) });
+        self.knn_sqlite(space, vec, k, &scope)
+    }
+
+    fn knn_sqlite(&mut self, space: Space, vec: &[f32], k: usize, scope: &Option<Scope>) -> Res<Vec<(i64, f64)>> {
         let filter = scope
             .as_ref()
             .map(|s| format!("AND rowid IN (SELECT id FROM memories WHERE {})", s.clause))
@@ -570,7 +616,7 @@ impl Store {
 
     /// The active memory nearest to a vector: (id, cosine).
     pub fn nearest_active(&mut self, space: Space, vec: &[f32]) -> Res<Option<(i64, f64)>> {
-        let scope = Some(Scope { clause: "status = 'active'".into(), params: vec![] });
+        let scope = Some(Scope { clause: "status = 'active'".into(), params: vec![], active_only: true, projects: None });
         Ok(self.knn(space, vec, 1, &scope)?.into_iter().next().map(|(id, d)| (id, distance_to_cosine(d))))
     }
 
@@ -585,13 +631,25 @@ impl Store {
         if ids.is_empty() {
             return Ok(vec![]);
         }
-        let sql = format!("SELECT {MEM_COLS} FROM memories WHERE id IN ({})", placeholders(ids.len()));
-        let mut st = self.conn.prepare(&sql).map_err(e)?;
-        let rows = st
-            .query_map(params_from_iter(ids.iter()), row_to_memory)
-            .map_err(e)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(e)?;
+        let (mut rows, miss) = match &self.accel {
+            Some(a) => a.rows(ids),
+            None => (vec![], ids.to_vec()),
+        };
+        if !miss.is_empty() {
+            let sql = format!("SELECT {MEM_COLS} FROM memories WHERE id IN ({})", placeholders(miss.len()));
+            let mut st = self.conn.prepare_cached(&sql).map_err(e)?;
+            let got = st
+                .query_map(params_from_iter(miss.iter()), row_to_memory)
+                .map_err(e)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(e)?;
+            if let Some(a) = &self.accel {
+                a.keep(&got);
+            }
+            rows.extend(got);
+        }
+        // The order SQLite returns for `id IN (...)`.
+        rows.sort_by_key(|m| m.id);
         Ok(rows)
     }
 
@@ -698,7 +756,17 @@ impl Store {
             return Ok(vec![]);
         }
 
-        let missing: Vec<i64> = fused.iter().filter(|f| f.2.is_none()).map(|f| f.0).collect();
+        let mut missing: Vec<i64> = fused.iter().filter(|f| f.2.is_none()).map(|f| f.0).collect();
+        if let Some(a) = &self.accel {
+            if let Some(dists) = a.distances(space, qvec, &missing) {
+                for (id, d) in dists {
+                    if let Some(f) = fused.iter_mut().find(|f| f.0 == id) {
+                        f.2 = Some(d);
+                    }
+                }
+                missing.retain(|id| fused.iter().any(|f| f.0 == *id && f.2.is_none()));
+            }
+        }
         if !missing.is_empty() {
             let sql = format!(
                 "SELECT rowid AS id, vec_distance_l2(embedding, ?) AS distance

@@ -14,6 +14,7 @@ Claude Code / Cursor / Codex / Desktop ──stdio──▶ thinktank serve  (th
 
 - `thinktank serve` is what every MCP client config runs. It answers the MCP handshake itself and forwards tool calls to the daemon.
 - The daemon starts on demand the first time any client needs it. It runs detached with a minimal environment, so it never holds an app's tokens. It exits on its own after 30 minutes with no clients (`THINKTANK_IDLE_EXIT_SECS`), and restarts itself when the binary is replaced.
+- Searches in the daemon use an in-memory vector index of the active memories (about 11 MB for MiniLM at 7k active rows). It sums each distance in exactly the order and rounding sqlite-vec uses, so results are identical to the SQL path, and it stays in step with every writer, the Node edition included, through `PRAGMA data_version`. A hot-row cache and an LRU of query embeddings sit next to it. `THINKTANK_INDEX=0` turns them off.
 - Embeddings run in-process with no ML runtime. The ONNX weights are read directly and the BERT encoder is implemented here. Matrix maths uses Apple Accelerate on macOS and a portable pure-Rust path elsewhere (`THINKTANK_PORTABLE_MATH=1` forces it on macOS too).
 - The models are all-MiniLM-L6-v2, which v1 uses (`memories_vec`), and optionally MongoDB/mdbr-leaf-ir (`memories_vec2`). Searches use the model named in `tt_meta.embed_primary`. Saves keep filling the MiniLM index while `compat_v1` is on, so the Node edition keeps working on rows v2 wrote.
 

@@ -22,6 +22,7 @@ mod report;
 mod setup;
 mod store;
 mod tools;
+mod vindex;
 mod ui;
 
 use daemon::{Client, Paths};
@@ -119,6 +120,7 @@ fn main() {
         Some("backfill") => backfill_cmd(&paths, &args[1..]),
         Some("check-embeddings") => check_embeddings(&paths, &args[1..]),
         Some("debug-search") => debug_search(&paths, &args[1..]),
+        Some("debug-index") => debug_index(&paths, &args[1..]),
         Some("debug-rank") => debug_rank(&paths, &args[1..]),
         Some("debug-text") => debug_text(&args[1..]),
         Some("tune") => tune(&paths, &args[1..]),
@@ -369,6 +371,61 @@ fn check_embeddings(paths: &Paths, args: &[String]) -> i32 {
         })
     );
     0
+}
+
+/// Compare the in-memory index with sqlite-vec's KNN for a list of queries
+/// (`[{"q": ..., "project": ...}]`), globally and in each query's project.
+fn debug_index(paths: &Paths, args: &[String]) -> i32 {
+    let Some(file) = args.first() else {
+        eprintln!("usage: thinktank debug-index <queries.json> [--space minilm|leaf] [--k n]");
+        return 2;
+    };
+    let brain = match daemon::open_brain(paths) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let space = space_arg(args).unwrap_or_else(|| brain.primary());
+    let k: usize = arg_after(args, "--k").and_then(|v| v.parse().ok()).unwrap_or(80);
+    let qs: Vec<Value> = match std::fs::read_to_string(file).ok().and_then(|t| serde_json::from_str(&t).ok()) {
+        Some(Value::Array(a)) => a,
+        _ => {
+            eprintln!("{file} is not a JSON list");
+            return 2;
+        }
+    };
+    let mut vecs = Vec::new();
+    let mut scopes: Vec<Vec<String>> = Vec::new();
+    for q in &qs {
+        let text = q.get("q").or_else(|| q.get("query")).and_then(Value::as_str).unwrap_or("");
+        match brain.embed_query(space, text) {
+            Ok(v) => vecs.push(v),
+            Err(e) => {
+                eprintln!("{e}");
+                return 1;
+            }
+        }
+        if let Some(p) = q.get("project").and_then(Value::as_str) {
+            if let Ok(v) = brain.store().project_variants(p) {
+                if !scopes.contains(&v) && scopes.len() < 25 {
+                    scopes.push(v);
+                }
+            }
+        }
+    }
+    let checked = vindex::self_check(&mut brain.store(), space, &vecs, k, &scopes);
+    match checked {
+        Ok(v) => {
+            println!("{v}");
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
 }
 
 fn debug_search(paths: &Paths, args: &[String]) -> i32 {

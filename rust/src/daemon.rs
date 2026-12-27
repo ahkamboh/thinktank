@@ -171,7 +171,7 @@ fn spawn_daemon(paths: &Paths) -> std::io::Result<()> {
     for k in [
         "HOME", "USERPROFILE", "LOCALAPPDATA", "TMPDIR", "TEMP", "TMP", "SystemRoot", "PATH",
         "THINKTANK_DB", "THINKTANK_ALIASES", "THINKTANK_SOCKET", "THINKTANK_MODELS", "THINKTANK_EMBED",
-        "THINKTANK_PORTABLE_MATH", "THINKTANK_IDLE_EXIT_SECS", "THINKTANK_ENCRYPT", "THINKTANK_PROFILE",
+        "THINKTANK_PORTABLE_MATH", "THINKTANK_IDLE_EXIT_SECS", "THINKTANK_ENCRYPT", "THINKTANK_PROFILE", "THINKTANK_INDEX",
     ] {
         if let Some(v) = std::env::var_os(k) {
             cmd.env(k, v);
@@ -427,6 +427,7 @@ fn handle(state: &State, ident: &mut Ident, msg: &Value) -> Value {
                 "vectors_minilm": mv,
                 "vectors_leaf": mv2,
                 "sqlite": sv,
+                "index": state.brain.accel().map(|a| a.stats()),
             }))
         }
         "capture" => {
@@ -642,6 +643,13 @@ pub fn run(paths: &Paths) -> Result<(), String> {
             match st.brain.embedder(st.brain.primary()) {
                 Ok(_) => eprintln!("[thinktank] model ready in {}ms", t0.elapsed().as_millis()),
                 Err(e) => eprintln!("[thinktank] model not loaded: {e}"),
+            }
+            // Then the search model's in-memory index, in the background and
+            // a moment later, so it doesn't slow the first search after a start.
+            if let Some(a) = st.brain.accel() {
+                a.prepare();
+                std::thread::sleep(Duration::from_millis(1500));
+                a.warm(st.brain.primary());
             }
         });
     }
