@@ -132,7 +132,15 @@ fn indent_at(text: &str, pos: usize) -> String {
 }
 
 fn pretty(v: &Value, indent: &str) -> String {
-    let s = serde_json::to_string_pretty(v).unwrap_or_default();
+    // Keep "command" before "args" (serde_json would sort the keys).
+    let s = match (v.get("command"), v.get("args")) {
+        (Some(c), Some(a)) if v.as_object().is_some_and(|o| o.len() == 2) => format!(
+            "{{\n  \"command\": {},\n  \"args\": {}\n}}",
+            serde_json::to_string(c).unwrap_or_default(),
+            serde_json::to_string(a).unwrap_or_default()
+        ),
+        _ => serde_json::to_string_pretty(v).unwrap_or_default(),
+    };
     s.replace('\n', &format!("\n{indent}"))
 }
 
@@ -162,8 +170,12 @@ pub fn set_json_entry(text: &str, entry: &Value) -> Result<String, String> {
         _ => {
             let at = top_at + 1;
             let comma = if top.is_empty() { "" } else { "," };
-            let block = json!({ "thinktank": entry });
-            format!("{}\n  \"mcpServers\": {}{comma}{}", &src[..at], pretty(&block, "  "), &src[at..])
+            format!(
+                "{}\n  \"mcpServers\": {{\n    \"thinktank\": {}\n  }}{comma}{}",
+                &src[..at],
+                pretty(entry, "    "),
+                &src[at..]
+            )
         }
     };
     let check: Value = serde_json::from_str(&out).map_err(|e| format!("edit produced invalid JSON: {e}"))?;
