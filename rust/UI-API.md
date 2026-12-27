@@ -18,7 +18,7 @@ The thinktank app is view only: it never writes. It talks to the daemon over the
 | `ui.room` | `project, states, limit, cursor` | `project, counts, agents [Agent], idle_count, next [Task ≤6], next_cursor` |
 | `ui.tasks` | `project?, limit, cursor` | `tasks [Task], total, next_cursor`, ordered late, then stalled, then soonest ETA |
 | `ui.timeline` | `project?, from_ms, to_ms` | `lanes [{project, items [{id, title, kind, status, start_ms, eta_ms, done_ms, progress, old_eta_ms []} or {milestone, id, title, at_ms}]}]` |
-| `ui.approvals` | `project?, area?, owner?, per_status` | `flags {notlive, stuck, noowner, waiting {n, oldest_h}}, totals {status: n}, lanes {suggested, approved, building, in_release: [DecisionMini]}, today {live, verified}` |
+| `ui.approvals` | `project?, area?, areas? [..], owner?, statuses? [..], per_status` | `flags {notlive, stuck, noowner, waiting {n, oldest_h}}, totals {status: n}, lanes {status: [DecisionMini]}, today {live, verified}`. `lanes` has one list per status in `statuses` (any decision status, for example `["live", "verified"]`), and defaults to suggested, approved, building and in_release. `areas` keeps items in any of those areas, for lanes and totals alike. |
 | `ui.decision` | **`item`** (for example `"D12"`) | `decision {...DecisionMini, title, detail, evidence, source, kind, reason}, steps_done, events [{ts, kind, agent, text}], linked [DecisionMini]` |
 | `ui.accounts` | none | `apps [{app, label, connected, live, sessions_today, events_today, last_seen_ms, per_hour [{h, by_project}]}]` |
 | `ui.search` | `q, project?, limit` | `memories [{id, kind, text, project, saved_by, saved_ms, seen}], decisions [DecisionMini], took_ms` |
@@ -26,7 +26,7 @@ The thinktank app is view only: it never writes. It talks to the daemon over the
 Shapes:
 - **Agent:** `{session, parent, name, app, project, kind (session, sub-agent or app), state (working, needs, stuck or idle), progress, task, started_ms, eta_ms, eta_prev_ms, eta_reason, heartbeat_ms, stalled, helpers, from_project}`
 - **Task:** `{id, title, project, owner {session, name}, progress, started_ms, eta_ms, eta_prev_ms, eta_reason, last_progress_ms, late, stalled, status}`
-- **DecisionMini:** `{id, short, status, owner, release, project, area, age_h, flags [...], progress, eta_ms}`
+- **DecisionMini:** `{id, short, status, owner, release, project, area, age_h, status_ms, flags [...], progress, eta_ms}`. `status_ms` is when the item reached its current status, so for a live item it is the time it went live.
 - **ProjectTile:** `{project, total, working, needs, stuck, idle, done_today, planned_today, top_active [Agent ≤5], more_active, next}`
 
 ## Push stream

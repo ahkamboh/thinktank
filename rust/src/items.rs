@@ -258,6 +258,8 @@ pub struct Filter<'a> {
     pub statuses: Vec<&'a str>,
     pub owner: Option<&'a str>,
     pub area: Option<&'a str>,
+    /// Any of these areas (on top of `area`); empty means no area filter.
+    pub areas: Vec<&'a str>,
     pub limit: i64,
     pub offset: i64,
 }
@@ -288,6 +290,10 @@ pub fn list(store: &mut Store, f: &Filter) -> Res<Vec<Item>> {
         clauses.push("area = ?".into());
         binds.push(a.to_string());
     }
+    if !f.areas.is_empty() {
+        clauses.push(format!("area IN ({})", vec!["?"; f.areas.len()].join(",")));
+        binds.extend(f.areas.iter().map(|a| a.to_string()));
+    }
     let wh = if clauses.is_empty() { "1 = 1".to_string() } else { clauses.join(" AND ") };
     let sql = format!(
         "SELECT {ITEM_COLS} FROM items WHERE {wh} ORDER BY status_at DESC, num DESC LIMIT {} OFFSET {}",
@@ -304,7 +310,7 @@ pub fn list(store: &mut Store, f: &Filter) -> Res<Vec<Item>> {
 }
 
 pub fn list_kind(store: &mut Store, kind: &str, project: Option<&str>, statuses: &[&str], limit: i64) -> Res<Vec<Item>> {
-    list(store, &Filter { kind: Some(kind), project, statuses: statuses.to_vec(), owner: None, area: None, limit, offset: 0 })
+    list(store, &Filter { kind: Some(kind), project, statuses: statuses.to_vec(), owner: None, area: None, areas: Vec::new(), limit, offset: 0 })
 }
 
 fn str_arg(a: &Value, k: &str) -> Option<String> {
@@ -775,7 +781,7 @@ pub fn item_list(brain: &Brain, _who: &Ident, a: &Value, forced_kind: Option<&st
     let area = str_arg(a, "area");
     let rows = list(
         &mut brain.reader(),
-        &Filter { kind: kind.as_deref(), project: project.as_deref(), statuses, owner: owner.as_deref(), area: area.as_deref(), limit, offset },
+        &Filter { kind: kind.as_deref(), project: project.as_deref(), statuses, owner: owner.as_deref(), area: area.as_deref(), areas: Vec::new(), limit, offset },
     )?;
     if wants_json(a) {
         let next = (rows.len() as i64 == limit).then(|| (offset + limit).to_string());
@@ -812,6 +818,7 @@ pub fn audit(store: &mut Store, project: Option<&str>) -> Res<Vec<Flag>> {
             statuses: vec!["suggested", "approved", "building", "in_release", "open", "working", "needs", "blocked"],
             owner: None,
             area: None,
+            areas: Vec::new(),
             limit: 500,
             offset: 0,
         },

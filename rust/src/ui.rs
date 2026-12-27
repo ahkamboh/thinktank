@@ -248,6 +248,7 @@ fn decision_mini(d: &Item, flags: &HashMap<String, Vec<&'static str>>, now: i64)
         "project": d.project,
         "area": d.area,
         "age_h": (now - d.status_at) / 3_600_000,
+        "status_ms": d.status_at,
         "flags": flags.get(&d.short).cloned().unwrap_or_default(),
         "progress": d.progress,
         "eta_ms": d.eta,
@@ -448,11 +449,39 @@ pub fn timeline(brain: &Brain, a: &Value) -> Res<Value> {
     Ok(json!({ "from_ms": from, "to_ms": to, "lanes": lanes.into_iter().map(|(p, v)| json!({ "project": p, "items": v })).collect::<Vec<_>>() }))
 }
 
+/// A list argument of strings; a single string counts as a list of one.
+fn list_arg(a: &Value, k: &str) -> Res<Vec<String>> {
+    match a.get(k) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::String(s)) => Ok(if s.trim().is_empty() { Vec::new() } else { vec![s.clone()] }),
+        Some(Value::Array(v)) => v
+            .iter()
+            .map(|x| x.as_str().map(str::to_string).ok_or_else(|| format!("{k} must be a list of strings")))
+            .filter(|r| r.as_ref().map_or(true, |s| !s.trim().is_empty()))
+            .collect(),
+        Some(_) => Err(format!("{k} must be a list of strings")),
+    }
+}
+
 pub fn approvals(brain: &Brain, a: &Value) -> Res<Value> {
     let project = str_arg(a, "project").map(str::to_string);
-    let area = str_arg(a, "area").map(str::to_string);
     let owner = str_arg(a, "owner").map(str::to_string);
     let per = a.get("per_status").and_then(Value::as_i64).unwrap_or(6).clamp(1, 50);
+    let mut areas = list_arg(a, "areas")?;
+    if let Some(one) = str_arg(a, "area") {
+        areas.push(one.to_string());
+    }
+    let wanted = list_arg(a, "statuses")?;
+    for s in &wanted {
+        if !items::DECISION_STATUSES.contains(&s.as_str()) {
+            return Err(format!("unknown status {s}; use {}", items::DECISION_STATUSES.join(", ")));
+        }
+    }
+    let lane_statuses: Vec<&str> = if wanted.is_empty() {
+        vec!["suggested", "approved", "building", "in_release"]
+    } else {
+        items::DECISION_STATUSES.iter().copied().filter(|s| wanted.iter().any(|w| w == s)).collect()
+    };
     let mut store = brain.reader();
     let now = now_ms();
     let flags_list = items::audit(&mut store, project.as_deref())?;
@@ -461,15 +490,18 @@ pub fn approvals(brain: &Brain, a: &Value) -> Res<Value> {
         flags.entry(f.item.clone()).or_default().push(flag_name(f.flag));
     }
     let mut totals = serde_json::Map::new();
+    let area_clause = if areas.is_empty() { String::new() } else { format!(" AND area IN ({})", vec!["?"; areas.len()].join(",")) };
     let mut st = store
         .conn
-        .prepare(
+        .prepare(&format!(
             "SELECT status, COUNT(*) FROM items WHERE kind = 'decision' AND (?1 IS NULL OR project = ?1)
-             AND (?2 IS NULL OR area = ?2) AND (?3 IS NULL OR owner = ?3) GROUP BY status",
-        )
+             AND (?2 IS NULL OR owner = ?2){area_clause} GROUP BY status"
+        ))
         .map_err(e)?;
+    let mut binds: Vec<rusqlite::types::Value> = vec![project.clone().into(), owner.clone().into()];
+    binds.extend(areas.iter().map(|x| rusqlite::types::Value::from(x.clone())));
     let rows = st
-        .query_map(params![project, area, owner], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+        .query_map(rusqlite::params_from_iter(binds), |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
         .map_err(e)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(e)?;
@@ -478,13 +510,14 @@ pub fn approvals(brain: &Brain, a: &Value) -> Res<Value> {
     }
     drop(st);
     let mut lanes = serde_json::Map::new();
-    for s in ["suggested", "approved", "building", "in_release"] {
+    for s in lane_statuses {
         let f = items::Filter {
             kind: Some("decision"),
             project: project.as_deref(),
             statuses: vec![s],
             owner: owner.as_deref(),
-            area: area.as_deref(),
+            area: None,
+            areas: areas.iter().map(String::as_str).collect(),
             limit: per,
             offset: 0,
         };
