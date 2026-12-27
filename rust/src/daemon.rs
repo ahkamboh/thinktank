@@ -111,6 +111,13 @@ pub struct Link {
 
 impl Link {
     fn connect(paths: &Paths) -> std::io::Result<Self> {
+        Self::connect_as(paths, "cli")
+    }
+
+    /// `mode` is "serve" for an MCP stdio client (its session leaves the
+    /// board when the link closes) or "cli" for one-off calls and hooks
+    /// (presence then just expires after now_ttl_minutes).
+    fn connect_as(paths: &Paths, mode: &str) -> std::io::Result<Self> {
         #[cfg(unix)]
         let (s, token) = (Stream::connect(&paths.socket)?, String::new());
         #[cfg(windows)]
@@ -124,7 +131,7 @@ impl Link {
         s.set_read_timeout(Some(Duration::from_secs(120)))?;
         let writer = s.try_clone()?;
         let mut link = Link { reader: BufReader::new(s), writer, next_id: 1 };
-        let hello = link.request(&json!({ "op": "hello", "token": token, "version": crate::mcp::SERVER_VERSION }))?;
+        let hello = link.request(&json!({ "op": "hello", "token": token, "version": crate::mcp::SERVER_VERSION, "mode": mode }))?;
         if hello["ok"] != json!(true) {
             return Err(std::io::Error::other(hello["error"].as_str().unwrap_or("daemon refused").to_string()));
         }
@@ -189,8 +196,8 @@ fn spawn_daemon(paths: &Paths) -> std::io::Result<()> {
 }
 
 /// Connect to the daemon, starting it if needed (waits up to 20 s).
-pub fn connect_or_start(paths: &Paths) -> Result<Link, String> {
-    if let Ok(l) = Link::connect(paths) {
+pub fn connect_or_start(paths: &Paths, mode: &str) -> Result<Link, String> {
+    if let Ok(l) = Link::connect_as(paths, mode) {
         return Ok(l);
     }
     spawn_daemon(paths).map_err(|e| format!("could not start the thinktank daemon: {e}"))?;
@@ -198,7 +205,7 @@ pub fn connect_or_start(paths: &Paths) -> Result<Link, String> {
     let mut last = String::new();
     while start.elapsed() < Duration::from_secs(20) {
         std::thread::sleep(Duration::from_millis(25));
-        match Link::connect(paths) {
+        match Link::connect_as(paths, mode) {
             Ok(l) => return Ok(l),
             Err(e) => last = e.to_string(),
         }
@@ -211,13 +218,20 @@ pub fn connect_or_start(paths: &Paths) -> Result<Link, String> {
 /// call retried once on a fresh one (restarting the daemon if needed).
 pub struct Client {
     paths: Paths,
+    mode: &'static str,
     links: Mutex<Vec<Link>>,
     ident: Mutex<Ident>,
 }
 
 impl Client {
+    /// A client for one-off calls and hooks.
     pub fn new(paths: Paths) -> Self {
-        Client { paths, links: Mutex::new(Vec::new()), ident: Mutex::new(Ident::default()) }
+        Client { paths, mode: "cli", links: Mutex::new(Vec::new()), ident: Mutex::new(Ident::default()) }
+    }
+
+    /// The MCP stdio client: its session leaves the board when it exits.
+    pub fn for_serve(paths: Paths) -> Self {
+        Client { paths, mode: "serve", links: Mutex::new(Vec::new()), ident: Mutex::new(Ident::default()) }
     }
 
     pub fn set_ident(&self, ident: Ident) {
@@ -230,7 +244,7 @@ impl Client {
         if let Some(l) = self.links.lock().unwrap_or_else(|p| p.into_inner()).pop() {
             return Ok(l);
         }
-        let mut l = connect_or_start(&self.paths)?;
+        let mut l = connect_or_start(&self.paths, self.mode)?;
         let ident = self.ident.lock().unwrap_or_else(|p| p.into_inner()).clone();
         l.request(&json!({ "op": "ident", "ident": ident })).map_err(|e| e.to_string())?;
         Ok(l)
@@ -447,6 +461,8 @@ fn serve_conn(state: Arc<State>, stream: Stream) {
     let good = hello["op"] == "hello" && (state.token.is_empty() || hello["token"].as_str() == Some(state.token.as_str()));
     // A UI connection is read-only: ui.* and status, nothing else.
     let ui_role = hello["role"] == "ui";
+    // Only an MCP serve link ends its session's presence when it closes.
+    let ends_presence = hello["mode"] == "serve";
     let reply = if good {
         json!({ "id": hello["id"], "ok": true, "version": crate::mcp::SERVER_VERSION, "pid": std::process::id(), "role": if ui_role { "ui" } else { "agent" } })
     } else {
@@ -507,7 +523,7 @@ fn serve_conn(state: Arc<State>, stream: Stream) {
     }
     state.clients.fetch_sub(1, Ordering::SeqCst);
     state.last_activity.store(crate::js::now_ms(), Ordering::Relaxed);
-    if !ui_role {
+    if !ui_role && ends_presence {
         let s = state.brain.store();
         let _ = ledger::leave(&s.conn, &ident);
     }

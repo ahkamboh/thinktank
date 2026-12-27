@@ -134,7 +134,7 @@ fn main() {
 fn serve(paths: Paths) -> i32 {
     use std::sync::{Arc, Mutex};
     let tools = Arc::new(mcp::tools());
-    let client = Arc::new(Client::new(paths));
+    let client = Arc::new(Client::for_serve(paths));
     let out = Arc::new(Mutex::new(std::io::stdout()));
     let write = |out: &Mutex<std::io::Stdout>, v: &Value| -> bool {
         let mut o = out.lock().unwrap_or_else(|p| p.into_inner());
