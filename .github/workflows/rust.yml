@@ -1,0 +1,89 @@
+name: rust
+
+# The Rust edition (v2): test on macOS and Windows on every change under
+# rust/, and on a v2.* tag build release binaries for macOS (arm64, x86_64)
+# and Windows (x86_64) and attach them to the GitHub release.
+
+on:
+  push:
+    branches: [main]
+    paths: ['rust/**', '.github/workflows/rust.yml']
+    tags: ['v2.*']
+  pull_request:
+    paths: ['rust/**', '.github/workflows/rust.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            name: macos-arm64
+          - os: windows-latest
+            name: windows-x86_64
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: rustup update stable && rustup default stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: ${{ matrix.name }}-cargo-${{ hashFiles('rust/Cargo.lock') }}
+      - name: Unit tests
+        run: cargo test --locked
+      - name: Unit tests on the portable maths path
+        if: runner.os == 'macOS'
+        env:
+          THINKTANK_PORTABLE_MATH: '1'
+        run: cargo test --locked
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v2.')
+    needs: test
+    permissions:
+      contents: write
+    strategy:
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            bin: thinktank
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            bin: thinktank
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin: thinktank.exe
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: rust
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: rustup update stable && rustup default stable && rustup target add ${{ matrix.target }}
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Package
+        run: |
+          mkdir -p dist
+          cp target/${{ matrix.target }}/release/${{ matrix.bin }} dist/
+          cd dist && tar czf ../thinktank-${{ github.ref_name }}-${{ matrix.target }}.tar.gz ${{ matrix.bin }}
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view ${{ github.ref_name }} >/dev/null 2>&1 || gh release create ${{ github.ref_name }} --draft --title "${{ github.ref_name }}" --notes "Rust edition. See rust/README.md."
+          gh release upload ${{ github.ref_name }} thinktank-${{ github.ref_name }}-${{ matrix.target }}.tar.gz --clobber
