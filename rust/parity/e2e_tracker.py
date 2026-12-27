@@ -15,7 +15,7 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-RUST = os.path.join(HERE, "..", "bin", "thinktank")
+RUST = os.environ.get("THINKTANK_BIN") or os.path.join(HERE, "..", "bin", "thinktank")
 WORK = sys.argv[1]
 assert "thinktank" in WORK and not WORK.endswith(".thinktank")
 if os.path.exists(WORK):

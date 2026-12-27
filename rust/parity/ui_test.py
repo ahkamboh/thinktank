@@ -18,7 +18,7 @@ import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-RUST = os.path.join(HERE, "..", "bin", "thinktank")
+RUST = os.environ.get("THINKTANK_BIN") or os.path.join(HERE, "..", "bin", "thinktank")
 DB = sys.argv[1]
 PROJECT = sys.argv[sys.argv.index("--project") + 1] if "--project" in sys.argv else "demo"
 assert not DB.endswith("/.thinktank/thinktank.db")

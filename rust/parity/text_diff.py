@@ -10,7 +10,7 @@ import json, os, random, sqlite3, subprocess, sys
 
 REPO, DB, WORK = sys.argv[1:4]
 HERE = os.path.dirname(os.path.abspath(__file__))
-RUST = os.path.join(HERE, "..", "bin", "thinktank")
+RUST = os.environ.get("THINKTANK_BIN") or os.path.join(HERE, "..", "bin", "thinktank")
 con = sqlite3.connect(DB)
 rows = con.execute("SELECT id, text, project FROM memories ORDER BY id").fetchall()
 con.close()

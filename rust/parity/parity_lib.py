@@ -14,7 +14,7 @@ LEAF = "--leaf" in sys.argv
 NODE = "/opt/homebrew/bin/node"
 NODE_CLI = os.path.join(REPO, "packages/cli/dist/cli.js")
 HERE = os.path.dirname(os.path.abspath(__file__))
-RUST = os.path.join(HERE, "..", "bin", "thinktank")
+RUST = os.environ.get("THINKTANK_BIN") or os.path.join(HERE, "..", "bin", "thinktank")
 LIVE = os.path.expanduser("~/.thinktank/thinktank.db")
 
 assert os.path.realpath(WORK).startswith(os.path.expanduser("~/Documents/claude")), "work dir must be under ~/Documents/claude"
