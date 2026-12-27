@@ -47,29 +47,33 @@ thinktank ingest           # read new lines of ~/.claude/projects and ~/.codex/s
 thinktank backfill --space leaf
 ```
 
-## Build
+## Build and install
 
 ```
 cd rust
 cargo build --release      # target/ stays inside rust/
-cp target/release/thinktank bin/thinktank
+mkdir -p ~/.thinktank/bin
+cp target/release/thinktank ~/.thinktank/bin/thinktank
+scripts/fetch-models.sh    # only if ~/.thinktank/models has no all-MiniLM-L6-v2 yet (v1 fills it)
 ```
+
+Replace the binary with `rm` then `cp`, not `cp` over it: macOS kills a signed binary that was overwritten in place. A running daemon notices the new binary and exits, and the next call starts the new one.
 
 ## Switching a client to v2, and back
 
-Point the client's `mcpServers.thinktank` at the binary:
+`thinktank setup --claude` (or `--cursor`, `--codex`, `--claude-desktop`) points the client's `mcpServers.thinktank` at the binary it runs from, after backing up the file:
 
 ```json
-{ "command": "/Users/<you>/Documents/GitHub/thinktank/rust/bin/thinktank", "args": ["serve"] }
+{ "command": "/Users/me/.thinktank/bin/thinktank", "args": ["serve"] }
 ```
 
-The way back is the Node command, which keeps working on the same database:
+The way back is the Node command, which keeps working on the same database. v1's own `setup` writes it again:
 
 ```json
-{ "command": "/opt/homebrew/bin/node", "args": ["--no-warnings=ExperimentalWarning", "/Users/<you>/Documents/GitHub/thinktank/packages/cli/dist/cli.js", "serve"] }
+{ "command": "/opt/homebrew/bin/node", "args": ["--no-warnings=ExperimentalWarning", "/Users/me/thinktank/packages/cli/dist/cli.js", "serve"] }
 ```
 
-Claude Desktop rewrites its config when it quits, so edit that file only while Desktop is closed.
+Claude Desktop rewrites its config when it quits, so edit that file only while Desktop is closed. The root [README](../README.md) has the whole switch-over.
 
 ## Not yet in v2
 
