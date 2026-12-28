@@ -790,23 +790,39 @@ pub fn search(brain: &Brain, a: &Value) -> Res<Value> {
     }))
 }
 
-/// The to-confirm queue (or captures in another status).
+/// The to-confirm queue (or captures in another status), optionally only
+/// some confidence levels or kinds of find; `total` counts every match.
 pub fn captures(brain: &Brain, a: &Value) -> Res<Value> {
     let project = str_arg(a, "project");
     let limit = limit_arg(a, 50);
     let cursor = cursor_arg(a) as i64;
-    let mut store = brain.reader();
-    let (rows, total) = match str_arg(a, "status") {
-        None | Some("to_confirm") => crate::report::to_confirm(&store.conn, project, limit, cursor)?,
-        Some(st) => {
-            if !items::CAPTURE_STATUSES.contains(&st) {
-                return Err(format!("unknown capture status {st}; use {}", items::CAPTURE_STATUSES.join(", ")));
-            }
-            let f = items::Filter { kind: Some("capture"), project, statuses: vec![st], owner: None, area: None, areas: Vec::new(), limit, offset: cursor };
-            let rows = items::list(&mut store, &f)?;
-            let n = rows.len() as i64;
-            (rows, cursor + n)
+    let status = str_arg(a, "status").unwrap_or("to_confirm");
+    if !items::CAPTURE_STATUSES.contains(&status) {
+        return Err(format!("unknown capture status {status}; use {}", items::CAPTURE_STATUSES.join(", ")));
+    }
+    let mut wanted: Option<Vec<&str>> = None;
+    for level in list_arg(a, "confidence")? {
+        let g = crate::capture::guesses_at(&level).ok_or(format!("unknown confidence {level}; use high, medium or low"))?;
+        wanted.get_or_insert_with(Vec::new).extend(g);
+    }
+    let kinds = list_arg(a, "guess")?;
+    for k in &kinds {
+        if !crate::capture::GUESSES.contains(&k.as_str()) {
+            return Err(format!("unknown guess {k}; use {}", crate::capture::GUESSES.join(", ")));
         }
+    }
+    if !kinds.is_empty() {
+        let given: Vec<&str> = crate::capture::GUESSES.iter().copied().filter(|g| kinds.iter().any(|k| k == g)).collect();
+        wanted = Some(match wanted {
+            Some(w) => w.into_iter().filter(|g| given.contains(g)).collect(),
+            None => given,
+        });
+    }
+    let store = brain.reader();
+    let (rows, total) = match &wanted {
+        // Asked for kinds that can't match (say high and rule): nothing.
+        Some(w) if w.is_empty() => (vec![], 0),
+        _ => crate::report::captures(&store.conn, project, status, wanted.as_deref().unwrap_or(&[]), limit, cursor)?,
     };
     let n = rows.len() as i64;
     let next = (cursor + n < total).then(|| (cursor + n).to_string());

@@ -48,13 +48,17 @@ usage: thinktank <command>
                        reads Claude Code's hook JSON on stdin
   capture [on|off]     show, or turn on or off, auto-capture of decisions from
                        transcripts at the end of each turn (Stop hook)
+  capture rescore [--dry-run]
+                       re-apply the capture rules to the to-confirm queue: dismiss
+                       what is already a decision or said before, two rules a message
   report [--day YYYY-MM-DD] [--json] [--write [--if-missing]]
                        the report, on demand: late approvals, decisions to
                        confirm, done per project; --write saves reports/<day>.md
   ingest [options]     read local agent transcripts into memory (opt-in)
                          --dry-run  --file <path>  --limit <n>  --project <p>
-  backfill [--space leaf|minilm] [--limit n]
+  backfill [--space leaf|minilm] [--limit n] | --items
                        embed rows that lack a vector, in the foreground
+                       (--items: decisions without an embedding, such as imports)
   check-embeddings [--sample n]
                        re-embed stored rows and compare with stored vectors
   debug-search <query> [--project p] [--space minilm|leaf]
@@ -282,6 +286,19 @@ fn backfill_cmd(paths: &Paths, args: &[String]) -> i32 {
             return 1;
         }
     };
+    if args.iter().any(|a| a == "--items") {
+        // Decisions without an embedding (tracker imports), in the foreground.
+        let mut done = 0;
+        loop {
+            let n = items::embed_missing(&brain, 256);
+            done += n;
+            if n == 0 {
+                break;
+            }
+        }
+        println!("embedded {done} decision(s)");
+        return 0;
+    }
     let space = space_arg(args).unwrap_or(Space::Leaf);
     let limit: i64 = arg_after(args, "--limit").and_then(|v| v.parse().ok()).unwrap_or(i64::MAX);
     if let Err(e) = brain.embedder(space) {
@@ -672,6 +689,19 @@ fn capture_cmd(paths: &Paths, args: &[String]) -> i32 {
             return 1;
         }
     };
+    if args.first().map(String::as_str) == Some("rescore") {
+        let dry = args.iter().any(|a| a == "--dry-run");
+        return match capture::rescore(&brain, dry) {
+            Ok(v) => {
+                println!("{v}");
+                0
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        };
+    }
     let conn = &brain.store().conn;
     match args.first().map(String::as_str) {
         Some(v @ ("on" | "off")) => match ledger::meta_set(conn, "capture", v) {

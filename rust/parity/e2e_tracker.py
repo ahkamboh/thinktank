@@ -153,6 +153,11 @@ r1 = imp()
 r2 = imp()
 check("import creates rows", r1["created"] == 3, r1)
 check("re-import is a no-op", r2["created"] == 0 and r2["unchanged"] == 3, r2)
+out = subprocess.run([RUST, "backfill", "--items"], env=env, capture_output=True, text=True).stdout
+con = sqlite3.connect(DB)
+missing = con.execute("SELECT COUNT(*) FROM items WHERE kind = 'decision' AND ext_id IS NOT NULL AND embedding IS NULL").fetchone()[0]
+con.close()
+check("imported decisions get embeddings", "embedded" in out and missing == 0, (out, missing))
 rows[1]["status"] = "live"
 open(jl, "w").write("\n".join(json.dumps(r) for r in rows) + "\n")
 r3 = imp()

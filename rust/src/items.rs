@@ -906,6 +906,30 @@ pub fn item_list(brain: &Brain, _who: &Ident, a: &Value, forced_kind: Option<&st
     Ok(render_list(&rows, &format!("No {} {}.", filter.as_deref().unwrap_or("open"), kind.as_deref().map(|k| format!("{k}s")).unwrap_or_else(|| "items".into()))))
 }
 
+/// Decisions without an embedding (rows the tracker importer wrote) get one,
+/// up to `n` at a time, so similar-idea warnings and capture checks see them.
+pub fn embed_missing(brain: &Brain, n: i64) -> usize {
+    let rows: Vec<(String, String)> = {
+        let r = brain.reader();
+        let Ok(mut st) = r.conn.prepare("SELECT id, title FROM items WHERE kind = 'decision' AND embedding IS NULL ORDER BY num LIMIT ?") else { return 0 };
+        st.query_map([n], |r| Ok((r.get(0)?, r.get(1)?))).map(|it| it.filter_map(Result::ok).collect()).unwrap_or_default()
+    };
+    let mut done = 0;
+    for (id, title) in rows {
+        let Ok(v) = brain.embed_doc_primary(&title) else { break };
+        let _jobs = crate::ledger::JOBS.lock().unwrap_or_else(|p| p.into_inner());
+        if brain
+            .store()
+            .conn
+            .execute("UPDATE items SET embedding = ? WHERE id = ? AND embedding IS NULL", params![crate::embed::to_blob(&v), id])
+            .is_ok()
+        {
+            done += 1;
+        }
+    }
+    done
+}
+
 // ---------------------------------------------------------------------------
 // Self-audit
 // ---------------------------------------------------------------------------

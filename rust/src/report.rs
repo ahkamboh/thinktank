@@ -107,20 +107,27 @@ pub fn late(conn: &Connection, now: i64) -> Res<Vec<Item>> {
 }
 
 pub fn to_confirm(conn: &Connection, project: Option<&str>, limit: i64, offset: i64) -> Res<(Vec<Item>, i64)> {
+    captures(conn, project, "to_confirm", &[], limit, offset)
+}
+
+/// Captures in a status, newest first, optionally only these kinds of find;
+/// the total counts every match, not just the page.
+pub fn captures(conn: &Connection, project: Option<&str>, status: &str, guesses: &[&str], limit: i64, offset: i64) -> Res<(Vec<Item>, i64)> {
+    let guess_clause = if guesses.is_empty() { String::new() } else { format!(" AND detail IN ({})", vec!["?"; guesses.len()].join(",")) };
+    let wh = format!("kind = 'capture' AND status = ?1 AND (?2 IS NULL OR project = ?2){guess_clause}");
+    let mut binds: Vec<rusqlite::types::Value> = vec![status.to_string().into(), project.map(str::to_string).into()];
+    binds.extend(guesses.iter().map(|g| rusqlite::types::Value::from(g.to_string())));
     let total: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM items WHERE kind = 'capture' AND status = 'to_confirm' AND (?1 IS NULL OR project = ?1)",
-            [project],
-            |r| r.get(0),
-        )
+        .query_row(&format!("SELECT COUNT(*) FROM items WHERE {wh}"), rusqlite::params_from_iter(binds.iter()), |r| r.get(0))
         .map_err(e)?;
+    let mut page = binds.clone();
+    page.push(limit.into());
+    page.push(offset.into());
+    let n = binds.len();
     let mut st = conn
-        .prepare(&format!(
-            "SELECT {ITEM_COLS} FROM items WHERE kind = 'capture' AND status = 'to_confirm' AND (?1 IS NULL OR project = ?1)
-             ORDER BY created_at DESC, num DESC LIMIT ?2 OFFSET ?3"
-        ))
+        .prepare(&format!("SELECT {ITEM_COLS} FROM items WHERE {wh} ORDER BY created_at DESC, num DESC LIMIT ?{} OFFSET ?{}", n + 1, n + 2))
         .map_err(e)?;
-    let rows = st.query_map(rusqlite::params![project, limit, offset], items::row_to_item).map_err(e)?.collect::<Result<Vec<_>, _>>().map_err(e)?;
+    let rows = st.query_map(rusqlite::params_from_iter(page.iter()), items::row_to_item).map_err(e)?.collect::<Result<Vec<_>, _>>().map_err(e)?;
     Ok((rows, total))
 }
 

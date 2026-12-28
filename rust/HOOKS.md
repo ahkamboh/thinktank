@@ -15,18 +15,20 @@ MCP instructions and rule files ask agents to use thinktank. Hooks make it autom
 
 At the end of each turn the daemon reads only the transcript lines it hasn't seen (it keeps a byte offset per transcript; the first time, only the turn that just ended). It looks for:
 
-- a short "yes", "go ahead", "approved" or "no, because ..." right after the assistant proposed something;
-- the user's own rules and decisions: "from now on", "never", "always", "rule", "we decided";
-- decisions teammates relay between sessions (cross-session messages), at most two per message;
+- the user's answer to something the assistant asked: a "yes", "go ahead" or "no, because ..." (or a yes with a little more said, as long as it doesn't hedge), or a click on one of the buttons the assistant offered. The question is the wrap-up ask or AskUserQuestion if there was one, else the proposal in the assistant's last message. A scan also reads back up to 512 KB before its new lines, so a reply at the start of a turn finds the question that ended the turn before;
+- the user's own rules and decisions: "from now on", "never", "always", "rule", "we decided", at most two from one message;
+- decisions teammates relay between sessions (the host's relayed messages), at most two per message;
 - decision sentences inside a voice call record (a `<VoiceCallRecord>` block), at most two per record.
 
-Only the user's own words approve or set a rule, including lines dictated on a voice call ("Spoken on a voice call: ..."). A relayed message is always `peer`, never an approval, and a voice call record is `voice-record` with low confidence. Tool results, file contents and other background blocks (system notes, task notices, hook output) are never a source.
+Only the user's own words approve or set a rule, including what they say on a voice call. A relayed message is always `peer`, never an approval, and a voice call record is `voice-record` with low confidence. Each capture carries a confidence: high for the user's own yes or no to a proposal, medium for rules and decisions picked out of their words and for teammates' messages, low for voice call records. Tool results, file contents and other background blocks (system notes, task notices, hook output) are never a source.
 
 Before anything is stored, the statement and the quote go through the shared secret redactor, then a second pass for captures that masks emails, phone numbers, card numbers (Luhn-checked), IBANs, account-like ids, long digit runs, long hex or base64 strings and "password is ..." values. Quotes are cut to 200 characters.
 
-Each find is embedded with the search model. If it is close to a decision, capture or memory that is already stored (cosine 0.85 or more), it is skipped. If it is related to an existing decision (0.6 to 0.85), it is queued with "may replace D12". Everything else becomes a capture, `C<n>` with status `to_confirm`, holding the statement, the redacted quote, who said it, the session and the time. Nothing leaves the machine: there is no API call, only local rules and the embedding model.
+Each find is embedded with the search model. If it is close to a decision or memory that is already stored (cosine 0.85 or more), it is skipped, and if it says again what an earlier capture said (0.80 or more; 0.95 for approvals, whose questions can read alike) it merges into that capture. If it is related to an existing decision (0.6 to 0.85), it is queued with "may replace D12". Everything else becomes a capture, `C<n>` with status `to_confirm`, holding the statement, the redacted quote, who said it, the session and the time. Nothing leaves the machine: there is no API call, only local rules and the embedding model.
 
 Captures show in `memory_resume` under "To confirm", in `item_list {kind: capture}`, in the UI's `ui.captures`, and in the daily report. To confirm one, call `decision_suggest {from_capture: "C7"}`: its words become the decision (approved, or declined for a decline) and the capture points at it. To drop one, call `item_update {id: "C7", status: "dismissed"}`.
+
+`thinktank capture rescore [--dry-run]` re-applies these rules to the to-confirm queue: captures that are already a decision or repeat an earlier one, and rules past the second from one message, are dismissed with a reason. Nothing is deleted. Decisions the tracker importer wrote get their embeddings in the background (or with `thinktank backfill --items`), so these checks see them too.
 
 `thinktank capture off` turns auto-capture and the warning off, and the Stop hook then does nothing. `thinktank capture on` turns it back on, and `thinktank capture` shows the state.
 

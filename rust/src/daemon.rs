@@ -734,6 +734,7 @@ fn housekeeping(state: Arc<State>) {
         }
         if idle {
             backfill_step(&state.brain, 32);
+            crate::items::embed_missing(&state.brain, 32);
         }
         // Opt-in transcript ingest (tt_meta.ingest_auto = 1), every 5 minutes.
         if idle && last_ingest.elapsed() > Duration::from_secs(300) {

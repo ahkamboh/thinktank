@@ -179,6 +179,14 @@ got = wait_for(lambda: (lambda r: r if r["data"]["total"] >= 5 else None)(ui("ui
 caps = got["data"]["captures"] if got else []
 check("decline queued, near-duplicate skipped", sorted(c["guess"] for c in caps) == ["approval", "decline", "peer", "rule", "voice-record"], caps)
 by = {c["guess"]: c for c in caps}
+hi = ui("ui.captures", project="demo", confidence="high")["data"]
+check("confidence high: only approvals and declines, total counts matches", hi["total"] == 2 and sorted(c["guess"] for c in hi["captures"]) == ["approval", "decline"] and all(c["confidence"] == "high" for c in hi["captures"]), hi)
+check("confidence medium and low", ui("ui.captures", project="demo", confidence=["medium", "low"])["data"]["total"] == 3)
+check("rules are medium confidence", by["rule"]["confidence"] == "medium", by["rule"])
+check("guess filter", ui("ui.captures", project="demo", guess=["rule", "peer"])["data"]["total"] == 2)
+check("confidence and guess together", ui("ui.captures", project="demo", confidence="high", guess=["rule"])["data"]["total"] == 0)
+check("unknown confidence refused", ui("ui.captures", confidence="sure").get("ok") is False)
+check("total counts beyond the page", ui("ui.captures", project="demo", confidence=["medium", "low"], limit=1)["data"]["total"] == 3)
 
 # 4. Confirm and dismiss.
 t = a.call("decision_suggest", {"from_capture": by["approval"]["id"]})
@@ -247,6 +255,43 @@ out, _ = hook("stop", STOP)
 time.sleep(1.5)
 check("no warning and no capture while off", out == "" and ui("ui.captures", project="demo")["data"]["total"] == 2, out)
 check("capture on", "auto-capture is on" in cli("capture", "on"))
+
+# 8b. Shapes the host really writes: a relayed teammate message (a meta line
+# with origin peer) and a button click answering the assistant's wrap-up ask.
+def meta_peer(name, body, i):
+    ts = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(T0 + i)) + ".000Z"
+    return json.dumps({"type": "user", "isMeta": True, "origin": {"kind": "peer", "name": name, "from": "local_y", "body": body},
+                       "sessionId": "tr-1", "cwd": "/w/demo", "timestamp": ts, "message": {"role": "user", "content": "Another Claude session sent a message: ..."}})
+
+
+def wrap_ask(question, labels, i):
+    ts = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(T0 + i)) + ".000Z"
+    return json.dumps({"type": "assistant", "sessionId": "tr-1", "cwd": "/w/demo", "timestamp": ts, "message": {"role": "assistant", "content": [
+        {"type": "tool_use", "name": "mcp__ccd_turn__wrap_up", "input": {"recap": "Done.", "ask": question, "actions": [{"label": l} for l in labels]}}]}})
+
+
+append([meta_peer("billing team", "Status update.\nDecided: refunds over 500 need a second reviewer.", 12),
+        wrap_ask("Turn on nightly backups for the reports database?", ["Turn them on", "Not now"], 13)])
+hook("stop", STOP)
+append([line("user", "Turn them on", 14)])
+hook("stop", STOP)
+got = wait_for(lambda: (lambda r: r if any(c["statement"].startswith("Turn on nightly backups") for c in r["data"]["captures"]) else None)(ui("ui.captures", project="demo")))
+new_caps = [c for c in (got["data"]["captures"] if got else []) if c["guess"] in ("peer", "approval")]
+check("relayed meta message becomes a peer capture", any(c["guess"] == "peer" and c["from"] == "billing team" and "second reviewer" in c["statement"] for c in new_caps), new_caps)
+check("button click approves the asked question, across two scans",
+      any(c["guess"] == "approval" and c["statement"].startswith("Turn on nightly backups") and c["quote"] == "Turn them on" and c["confidence"] == "high" for c in new_caps), new_caps)
+
+# 8c. Rescore: a capture that is now a decision is dismissed (dry run first).
+rule_cap = by["rule"]
+t = a.call("decision_suggest", {"title": rule_cap["statement"], "project": "demo", "status": "approved", "owner": "x"})
+check("rule saved as a decision", "[approved]" in t, t)
+dry = json.loads(cli_out("capture", "rescore", "--dry-run"))
+check("rescore dry run counts it", dry["dismissed"]["already_a_decision"] >= 1 and dry["dry_run"], dry)
+check("dry run changes nothing", ui("ui.captures", project="demo", status="dismissed")["data"]["total"] == 1)
+real = json.loads(cli_out("capture", "rescore"))
+dis = ui("ui.captures", project="demo", status="dismissed")["data"]["captures"]
+check("rescore dismisses it with a reason, deletes nothing", real["dismissed"]["already_a_decision"] == dry["dismissed"]["already_a_decision"]
+      and any(c["id"] == rule_cap["id"] for c in dis), (real, [c["id"] for c in dis]))
 
 # 8. The log and the file.
 con = sqlite3.connect(DB)

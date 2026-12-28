@@ -30,6 +30,7 @@ use crate::tools::Brain;
 use regex::Regex;
 use rusqlite::Connection;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -46,6 +47,16 @@ const FIRST_WINDOW: u64 = 2 * 1024 * 1024;
 const PEER_MAX: usize = 2;
 /// Quotes are kept this short.
 const QUOTE_MAX: usize = 200;
+/// Rules and decisions taken from one user message, at most.
+const RULES_PER_TURN: usize = 2;
+/// A rule, decision or relayed find this close to an earlier capture is the
+/// same one said again: it merges into that capture.
+pub const CAPTURE_DUP_SIM: f64 = 0.80;
+/// Approvals of different questions can read alike ("merge PR 5" and "merge
+/// PR 6"), so only near-identical ones merge.
+pub const APPROVAL_DUP_SIM: f64 = 0.95;
+/// How far back a scan reads for the question a reply answers.
+const LOOK_BACK: u64 = 512 * 1024;
 
 fn e<E: std::fmt::Display>(err: E) -> String {
     err.to_string()
@@ -79,6 +90,10 @@ pub struct Found {
 }
 
 struct Pats {
+    approve: Regex,
+    approve_start: Regex,
+    decline: Regex,
+    hedge: Regex,
     rule: Regex,
     strong_rule: Regex,
     peer: Regex,
@@ -100,6 +115,10 @@ struct Pats {
 fn pats() -> &'static Pats {
     static P: OnceLock<Pats> = OnceLock::new();
     P.get_or_init(|| Pats {
+        approve: Regex::new(r"(?i)^(yes|yep|yeah|ok|okay|sure|go|go ahead|go for it|do it|do that|approved?|ship it|sounds good|perfect|great|lgtm|please do|proceed|confirmed?)(?-u:\b)[\s,.!]*(do it|go ahead|please|thanks|go|ship it|proceed)?[\s.!]*$").expect("approve"),
+        approve_start: Regex::new(r"(?i)^(yes|yep|yeah|ok|okay|sure|go ahead|go for it|do it|approved?|ship it|sounds good|lgtm|please do|proceed|confirmed?|let's do it|let's go)(?-u:\b)").expect("approve start"),
+        decline: Regex::new(r"(?i)^(no|nope|don't|do not|not now|skip( it| that)?|drop (it|that)|cancel( it| that)?|leave it|never mind)(?-u:\b)").expect("decline"),
+        hedge: Regex::new(r"(?i)(?-u:\b)(but|however|wait|hold on|hold off|not yet|don't|do not|instead|first check|before you)(?-u:\b)").expect("hedge"),
         rule: Regex::new(r"(?i)(?-u:\b)(from now on|going forward|never|always|rule|policy|every time|decided|decide|decision|approved?|must not|don't ever|do not ever)(?-u:\b)").expect("rule"),
         strong_rule: Regex::new(r"(?i)(?-u:\b)(from now on|going forward|never|always|rule|policy|every time|must not|don't ever|do not ever)(?-u:\b)").expect("strong rule"),
         peer: Regex::new(r"(?i)(?-u:\b)(approved|decided|decision|agreed|said yes|signed off|go-ahead|from now on|going forward|never|always)(?-u:\b)").expect("peer"),
@@ -214,12 +233,24 @@ pub fn split_blocks(text: &str) -> (String, Vec<(String, String, String)>) {
 /// Where a turn came from.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Src {
-    /// The user's own words, or the assistant's reply.
+    /// The user's own words (typed, or spoken on a voice call), or the assistant's reply.
     Own,
     /// A message relayed from another session, with its sender.
     Peer(String),
     /// Text inside a voice call record.
     Voice,
+    /// The assistant's explicit question (a wrap-up ask or AskUserQuestion),
+    /// with the answers it offered as buttons.
+    Ask(Vec<String>),
+}
+
+/// One turn of a transcript: `fresh` when it is new since the last scan
+/// (older turns are read only as context for a reply).
+#[derive(Debug, Clone)]
+pub struct Ev {
+    pub turn: Turn,
+    pub src: Src,
+    pub fresh: bool,
 }
 
 fn machine_words(t: &str) -> bool {
@@ -228,6 +259,18 @@ fn machine_words(t: &str) -> bool {
         || t.starts_with("This session is being continued")
         || t.starts_with("Base directory for this skill")
         || t.starts_with("Stop hook feedback")
+        || t.starts_with("Another Claude session sent a message")
+}
+
+fn turn_of(d: &Value, role: &str, text: String) -> Turn {
+    Turn {
+        role: role.into(),
+        text,
+        session: d["sessionId"].as_str().map(str::to_string),
+        project: ingest::project_of(d["cwd"].as_str()),
+        model: None,
+        ts: ingest::parse_ts(&d["timestamp"]),
+    }
 }
 
 /// The turns in one Claude Code user line: the user's own words, plus any
@@ -246,20 +289,12 @@ fn user_line(d: &Value) -> Vec<(Turn, Src)> {
         _ => return vec![],
     };
     let p = pats();
-    let turn = |role: &str, text: String| Turn {
-        role: role.into(),
-        text,
-        session: d["sessionId"].as_str().map(str::to_string),
-        project: ingest::project_of(d["cwd"].as_str()),
-        model: None,
-        ts: ingest::parse_ts(&d["timestamp"]),
-    };
     let (rest, blocks) = split_blocks(&raw);
     let mut out = Vec::new();
     let words = js::trim(&rest);
     let words = js::trim(p.voice_prefix.replace(words, "").as_ref()).to_string();
     if !words.is_empty() && !machine_words(&words) {
-        out.push((turn("user", words), Src::Own));
+        out.push((turn_of(d, "user", words), Src::Own));
     }
     for (name, attrs, body) in blocks {
         let body = js::trim(&body).to_string();
@@ -273,27 +308,91 @@ fn user_line(d: &Value) -> Vec<(Turn, Src)> {
                 .or_else(|| p.attr_from.captures(&attrs))
                 .map(|m| m[1].to_string())
                 .unwrap_or_else(|| "another session".into());
-            out.push((turn("peer", body), Src::Peer(from)));
+            out.push((turn_of(d, "peer", body), Src::Peer(from)));
         } else if p.voice_tag.is_match(&name) {
-            out.push((turn("voice", body), Src::Voice));
+            out.push((turn_of(d, "voice", body), Src::Voice));
         }
     }
     out
 }
 
-/// Turns from transcript lines, each with where it came from.
-pub fn parse_lines(text: &str) -> Vec<(Turn, Src)> {
+/// The assistant's explicit questions in one line: a wrap-up `ask` with its
+/// button labels, or AskUserQuestion's first question with its options.
+fn asks_in(d: &Value) -> Vec<(Turn, Src)> {
     let mut out = Vec::new();
-    for line in text.lines() {
-        let Ok(d) = serde_json::from_str::<Value>(line) else { continue };
-        if d["type"] == "user" {
-            if d["isMeta"] == json!(true) || d["isSidechain"] == json!(true) {
-                continue;
+    for part in d["message"]["content"].as_array().into_iter().flatten() {
+        if part["type"] != "tool_use" {
+            continue;
+        }
+        let name = part["name"].as_str().unwrap_or("");
+        let input = &part["input"];
+        if name.ends_with("wrap_up") {
+            if let Some(ask) = input["ask"].as_str().filter(|a| !js::trim(a).is_empty()) {
+                let labels = input["actions"].as_array().into_iter().flatten().filter_map(|a| a["label"].as_str().map(str::to_string)).collect();
+                out.push((turn_of(d, "assistant", js::trim(ask).to_string()), Src::Ask(labels)));
             }
-            out.extend(user_line(&d));
-        } else if let Some(t) = ingest::parse_line(line) {
-            // Assistant replies, and Codex's user and assistant messages.
-            out.push((t, Src::Own));
+        } else if name == "AskUserQuestion" {
+            if let Some(q) = input["questions"].as_array().and_then(|qs| qs.first()) {
+                if let Some(text) = q["question"].as_str() {
+                    let labels = q["options"].as_array().into_iter().flatten().filter_map(|o| o["label"].as_str().map(str::to_string)).collect();
+                    out.push((turn_of(d, "assistant", js::trim(text).to_string()), Src::Ask(labels)));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Turns from transcript lines, each with where it came from and the byte
+/// position of its line within `text`.
+pub fn parse_lines(text: &str) -> Vec<(Turn, Src, usize)> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    for line in text.split_inclusive('\n') {
+        let at = pos;
+        pos += line.len();
+        let line = line.trim_end_matches(['\n', '\r']);
+        let Ok(d) = serde_json::from_str::<Value>(line) else { continue };
+        if d["isSidechain"] == json!(true) {
+            continue;
+        }
+        match d["type"].as_str() {
+            Some("user") if d["isMeta"] == json!(true) => match d["origin"]["kind"].as_str() {
+                // A teammate's message, relayed by the host: always peer.
+                Some("peer") => {
+                    let body = d["origin"]["body"].as_str().map(str::to_string).unwrap_or_default();
+                    let body = js::trim(&split_blocks(&body).0).to_string();
+                    let from = d["origin"]["name"].as_str().or(d["origin"]["from"].as_str()).unwrap_or("another session").to_string();
+                    if !body.is_empty() {
+                        out.push((turn_of(&d, "peer", body), Src::Peer(from), at));
+                    }
+                }
+                // The user speaking on a voice call: their own words.
+                Some("voice-call") => out.extend(user_line(&d).into_iter().map(|(t, s)| (t, s, at))),
+                _ => {}
+            },
+            Some("user") => out.extend(user_line(&d).into_iter().map(|(t, s)| (t, s, at))),
+            Some("assistant") => {
+                let text: Vec<&str> = d["message"]["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|p| p["type"] == "text")
+                    .filter_map(|p| p["text"].as_str())
+                    .collect();
+                if !text.is_empty() {
+                    out.push((turn_of(&d, "assistant", text.join("\n")), Src::Own, at));
+                } else if let Some(s) = d["message"]["content"].as_str() {
+                    out.push((turn_of(&d, "assistant", s.to_string()), Src::Own, at));
+                }
+                out.extend(asks_in(&d).into_iter().map(|(t, s)| (t, s, at)));
+            }
+            // Codex rollout files.
+            _ => {
+                if let Some(t) = ingest::parse_line(line) {
+                    out.push((t, Src::Own, at));
+                }
+            }
         }
     }
     out
@@ -317,60 +416,119 @@ fn decision_sentences(text: &str) -> Vec<String> {
     out
 }
 
-/// Everything in these turns worth confirming (before the "already saved" check).
-pub fn find_all(turns: &[(Turn, Src)]) -> Vec<Found> {
+/// The user's reply to a question: Some(true) approves, Some(false) declines.
+/// Buttons count as the label the user clicked.
+fn verdict(words: &str, labels: &[String]) -> Option<bool> {
+    let p = pats();
+    let w = js::trim(words);
+    if js::len16(w) > 200 {
+        return None;
+    }
+    if p.decline.is_match(w) {
+        return Some(false);
+    }
+    if p.approve.is_match(w) {
+        return Some(true);
+    }
+    if let Some(l) = labels.iter().find(|l| js::trim(l).eq_ignore_ascii_case(w)) {
+        return Some(!p.decline.is_match(js::trim(l)));
+    }
+    // "yes, and keep the old flag too": an approval with a little more said,
+    // unless it hedges or asks something back.
+    if p.approve_start.is_match(w) && js::len16(w) <= 160 && !w.ends_with('?') && !p.hedge.is_match(w) {
+        return Some(true);
+    }
+    None
+}
+
+/// Everything in these turns worth confirming (before the "already saved"
+/// check). Only fresh turns produce finds; older ones are context.
+pub fn find_all(evs: &[Ev]) -> Vec<Found> {
     let p = pats();
     let mut out = Vec::new();
-    // Only the user's own words approve or set a rule, through ingest's rules.
-    let own: Vec<Turn> = turns.iter().filter(|(_, s)| *s == Src::Own).map(|(t, _)| t.clone()).collect();
-    let pl = ingest::plan(&own);
-    for (prop, approved, words, t) in pl.decisions {
-        out.push(Found {
-            statement: prop,
-            quote: words,
-            guess: if approved { "approval" } else { "decline" },
-            from: "user".into(),
+    let mut last_text: Option<String> = None;
+    let mut last_ask: Option<(String, Vec<String>)> = None;
+    for ev in evs {
+        let t = &ev.turn;
+        let found = |statement: String, quote: String, guess: &'static str, from: String| Found {
+            statement,
+            quote,
+            guess,
+            from,
             ts: t.ts,
             session: t.session.clone(),
             project: t.project.clone(),
-        });
-    }
-    for (t, cands) in pl.memories {
-        for c in cands {
-            if !p.rule.is_match(&c.text) {
-                continue;
-            }
-            out.push(Found {
-                statement: c.text.clone(),
-                quote: c.text.clone(),
-                guess: if p.strong_rule.is_match(&c.text) { "rule" } else { "decision" },
-                from: "user".into(),
-                ts: t.ts,
-                session: t.session.clone(),
-                project: t.project.clone(),
-            });
-        }
-    }
-    // Relayed messages are always peer; voice call records are low confidence.
-    for (t, src) in turns {
-        let (guess, from) = match src {
-            Src::Own => continue,
-            Src::Peer(f) => ("peer", f.clone()),
-            Src::Voice => ("voice-record", "voice call record".to_string()),
         };
-        for s in decision_sentences(&t.text) {
-            out.push(Found { statement: s.clone(), quote: s, guess, from: from.clone(), ts: t.ts, session: t.session.clone(), project: t.project.clone() });
+        match &ev.src {
+            Src::Own if t.role == "assistant" => last_text = Some(t.text.clone()),
+            Src::Ask(labels) => last_ask = Some((t.text.clone(), labels.clone())),
+            Src::Own => {
+                let safe = redact_secrets(&t.text).text;
+                let labels = last_ask.as_ref().map(|a| a.1.clone()).unwrap_or_default();
+                let proposal = last_ask.as_ref().map(|a| a.0.clone()).or_else(|| last_text.as_deref().and_then(|x| ingest::proposal_of(&redact_secrets(x).text)));
+                match (verdict(&safe, &labels), proposal) {
+                    (Some(approved), Some(prop)) => {
+                        if ev.fresh {
+                            let guess = if approved { "approval" } else { "decline" };
+                            out.push(found(prop, js::trim(&safe).to_string(), guess, "user".into()));
+                        }
+                    }
+                    (Some(_), None) => {}
+                    (None, _) if ev.fresh => {
+                        // The user's own rules and decisions: at most two a turn.
+                        let mut n = 0;
+                        for c in crate::extract::chat_candidates(&safe, None) {
+                            if n >= RULES_PER_TURN || !DURABLE.contains(&c.kind.as_str()) || !p.rule.is_match(&c.text) {
+                                continue;
+                            }
+                            let guess = if p.strong_rule.is_match(&c.text) { "rule" } else { "decision" };
+                            out.push(found(c.text.clone(), c.text, guess, "user".into()));
+                            n += 1;
+                        }
+                    }
+                    _ => {}
+                }
+                last_text = None;
+                last_ask = None;
+            }
+            Src::Peer(from) if ev.fresh => {
+                for s in decision_sentences(&t.text) {
+                    out.push(found(s.clone(), s, "peer", from.clone()));
+                }
+            }
+            Src::Voice if ev.fresh => {
+                for s in decision_sentences(&t.text) {
+                    out.push(found(s.clone(), s, "voice-record", "voice call record".into()));
+                }
+            }
+            _ => {}
         }
     }
     out
 }
 
-/// How much a find can be trusted.
+/// Kinds of memory candidate that can be a rule or a decision.
+const DURABLE: [&str; 3] = ["decision", "constraint", "preference"];
+
+/// Every kind of find.
+pub const GUESSES: [&str; 6] = ["approval", "decline", "rule", "decision", "peer", "voice-record"];
+
+/// How much a find can be trusted: high for the user's own yes or no to a
+/// proposal, medium for rules and decisions picked out of their words and
+/// for teammates' messages, low for voice call records.
 pub fn confidence(guess: &str) -> &'static str {
     match guess {
-        "approval" | "decline" | "rule" => "high",
+        "approval" | "decline" => "high",
         "voice-record" => "low",
         _ => "medium",
+    }
+}
+
+/// The kinds of find at a confidence level.
+pub fn guesses_at(level: &str) -> Option<Vec<&'static str>> {
+    match level {
+        "high" | "medium" | "low" => Some(GUESSES.iter().copied().filter(|g| confidence(g) == level).collect()),
+        _ => None,
     }
 }
 
@@ -388,51 +546,80 @@ fn read_lines(path: &Path, from: u64, max: u64) -> std::io::Result<(String, u64)
     }
 }
 
-/// The new turns of a transcript since the last scan, and the offset to store.
-fn new_turns(path: &Path, prev: Option<u64>) -> std::io::Result<(Vec<(Turn, Src)>, u64)> {
+/// The turns of a transcript to look at, and the offset to store. Turns
+/// since the last scan are fresh; up to LOOK_BACK bytes before them are read
+/// too, so a "yes" at the start of a turn finds the question that ended the
+/// one before.
+fn new_turns(path: &Path, prev: Option<u64>) -> std::io::Result<(Vec<Ev>, u64)> {
     let size = std::fs::metadata(path)?.len();
+    let read = |from: u64, max: u64| -> std::io::Result<(String, u64, u64)> {
+        // Start at a line boundary at or after `from`.
+        let (mut text, end) = read_lines(path, from, max)?;
+        let mut start = from;
+        if from > 0 {
+            match text.find('\n') {
+                Some(i) => {
+                    start += i as u64 + 1;
+                    text = text[i + 1..].to_string();
+                }
+                None => text.clear(),
+            }
+        }
+        Ok((text, start, end))
+    };
     match prev {
         Some(off) if off <= size => {
-            let (text, end) = read_lines(path, off, MAX_READ)?;
-            Ok((parse_lines(&text), end))
+            let from = off.saturating_sub(LOOK_BACK);
+            let (text, start, end) = read(from, (off - from) + MAX_READ)?;
+            let evs = parse_lines(&text)
+                .into_iter()
+                .map(|(turn, src, at)| Ev { fresh: start + at as u64 >= off, turn, src })
+                .collect();
+            Ok((evs, end))
         }
         // First sight (or the file was replaced): only the turn that just
-        // ended, from the assistant message before the last user message.
+        // ended is fresh (the user's messages since the assistant last spoke,
+        // and what followed); that last assistant message is context.
         _ => {
-            let start = size.saturating_sub(FIRST_WINDOW);
-            let (mut text, end) = read_lines(path, start, FIRST_WINDOW + 1)?;
-            if start > 0 {
-                text = text.split_once('\n').map(|x| x.1.to_string()).unwrap_or_default();
-            }
-            let turns = parse_lines(&text);
-            let last_user = turns.iter().rposition(|(t, s)| *s == Src::Own && t.role == "user");
-            let from = match last_user {
-                Some(i) => turns[..i].iter().rposition(|(t, s)| *s == Src::Own && t.role == "assistant").unwrap_or(i),
-                None => turns.len(),
+            let (text, _, end) = read(size.saturating_sub(FIRST_WINDOW), FIRST_WINDOW + 1)?;
+            let all = parse_lines(&text);
+            let last_user = all.iter().rposition(|(t, s, _)| *s == Src::Own && t.role == "user");
+            let first_fresh = match last_user {
+                Some(u) => all[..u].iter().rposition(|(t, s, _)| t.role == "assistant" || matches!(s, Src::Ask(_))).map(|a| a + 1).unwrap_or(0),
+                None => all.len(),
             };
-            Ok((turns[from..].to_vec(), end))
+            let evs = all.into_iter().enumerate().map(|(i, (turn, src, _))| Ev { fresh: i >= first_fresh, turn, src }).collect();
+            Ok((evs, end))
         }
     }
 }
 
-/// The stored decision or capture closest to a vector: (short, kind, status, cosine).
-fn best_item(conn: &Connection, v: &[f32]) -> Res<Option<(String, String, String, f64)>> {
+/// The stored decision and the earlier capture closest to a vector:
+/// (short id, status, cosine) for each.
+type Near = Option<(String, String, f64)>;
+fn nearest_items(conn: &Connection, v: &[f32]) -> Res<(Near, Near)> {
     let mut st = conn
         .prepare_cached("SELECT kind, num, status, embedding FROM items WHERE kind IN ('decision', 'capture') AND embedding IS NOT NULL")
         .map_err(e)?;
     let rows = st
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, Vec<u8>>(3)?)))
         .map_err(e)?;
-    let mut best: Option<(String, String, String, f64)> = None;
+    let (mut dec, mut cap): (Near, Near) = (None, None);
     for row in rows {
         let (kind, num, status, blob) = row.map_err(e)?;
         let c = items::cosine(v, &crate::embed::from_blob(&blob));
-        if best.as_ref().is_none_or(|b| c > b.3) {
-            let short = format!("{}{num}", if kind == "capture" { 'C' } else { 'D' });
-            best = Some((short, kind, status, c));
+        let slot = if kind == "capture" { &mut cap } else { &mut dec };
+        if slot.as_ref().is_none_or(|b| c > b.2) {
+            *slot = Some((format!("{}{num}", if kind == "capture" { 'C' } else { 'D' }), status, c));
         }
     }
-    Ok(best)
+    Ok((dec, cap))
+}
+
+/// How close to an earlier capture a find of this kind may be before it
+/// counts as the same one.
+pub fn dup_sim(guess: &str) -> f64 {
+    if matches!(guess, "approval" | "decline") { APPROVAL_DUP_SIM } else { CAPTURE_DUP_SIM }
 }
 
 fn fnv(s: &str) -> u64 {
@@ -449,20 +636,19 @@ fn queue(brain: &Brain, job: &Job, f: &Found) -> Res<Option<String>> {
         return Ok(None);
     }
     let v = brain.embed_doc_primary(&statement)?;
-    let best = {
+    let dec = {
         let mut r = brain.reader();
-        let best = best_item(&r.conn, &v)?;
-        if best.as_ref().is_some_and(|b| b.3 >= SAVED_SIM) {
+        let (dec, cap) = nearest_items(&r.conn, &v)?;
+        // Already a decision, or said before and queued (merged into that capture).
+        if dec.as_ref().is_some_and(|d| d.2 >= SAVED_SIM) || cap.as_ref().is_some_and(|c| c.2 >= dup_sim(f.guess)) {
             return Ok(None);
         }
         if r.nearest_active(brain.primary(), &v)?.is_some_and(|(_, c)| c >= SAVED_SIM) {
             return Ok(None);
         }
-        best
+        dec
     };
-    let may_replace = best
-        .filter(|b| b.1 == "decision" && b.3 >= RELATED_SIM && !matches!(b.2.as_str(), "declined" | "superseded"))
-        .map(|b| b.0);
+    let may_replace = dec.filter(|d| d.2 >= RELATED_SIM && !matches!(d.1.as_str(), "declined" | "superseded")).map(|d| d.0);
     let who = Ident { agent: Some("thinktank-capture".into()), app: Some("thinktank".into()), session, ..Default::default() };
     let file = job.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let mut store = brain.store();
@@ -517,6 +703,74 @@ pub fn scan(brain: &Brain, job: &Job) -> Res<Vec<String>> {
         )
         .map_err(e)?;
     Ok(made)
+}
+
+/// Re-score the to-confirm queue under the current rules: a capture that is
+/// already a decision, or the same as an earlier capture, is dismissed, and at
+/// most two rules or decisions stay from one turn. Only captures change, and
+/// only to `dismissed` with a reason; nothing is deleted.
+pub fn rescore(brain: &Brain, dry: bool) -> Res<Value> {
+    type Row = (String, i64, Option<String>, i64, Option<String>, Vec<f32>);
+    let load = |sql: &str| -> Res<Vec<Row>> {
+        let r = brain.reader();
+        let mut st = r.conn.prepare(sql).map_err(e)?;
+        let rows = st
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, i64>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, Vec<u8>>(5)?))
+            })
+            .map_err(e)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(e)?;
+        Ok(rows.into_iter().map(|(a, b, c, d, f, g)| (a, b, c, d, f, crate::embed::from_blob(&g))).collect())
+    };
+    let queue = load("SELECT id, num, session, created_at, detail, embedding FROM items WHERE kind = 'capture' AND status = 'to_confirm' AND embedding IS NOT NULL ORDER BY num")?;
+    let decisions = load("SELECT id, num, session, created_at, detail, embedding FROM items WHERE kind = 'decision' AND embedding IS NOT NULL")?;
+    let settled = load("SELECT id, num, session, created_at, detail, embedding FROM items WHERE kind = 'capture' AND status != 'to_confirm' AND embedding IS NOT NULL")?;
+    let mut kept: Vec<(i64, &Vec<f32>)> = Vec::new();
+    let mut per_turn: HashMap<(Option<String>, i64), usize> = HashMap::new();
+    let mut out: Vec<(String, String)> = Vec::new();
+    let (mut as_decision, mut as_dup, mut over_turn) = (0, 0, 0);
+    for (id, _, session, at, guess, v) in &queue {
+        let g = guess.as_deref().unwrap_or("rule");
+        if let Some(d) = decisions.iter().find(|d| items::cosine(v, &d.5) >= SAVED_SIM) {
+            out.push((id.clone(), format!("already decision D{} (rescore)", d.1)));
+            as_decision += 1;
+            continue;
+        }
+        let earlier = kept.iter().map(|(n, w)| (*n, *w)).chain(settled.iter().map(|x| (x.1, &x.5))).find(|(_, w)| items::cosine(v, w) >= dup_sim(g));
+        if let Some((n, _)) = earlier {
+            out.push((id.clone(), format!("same as C{n} (rescore)")));
+            as_dup += 1;
+            continue;
+        }
+        if matches!(g, "rule" | "decision") {
+            let k = per_turn.entry((session.clone(), *at)).or_default();
+            if *k >= RULES_PER_TURN {
+                out.push((id.clone(), "more than two rules from one message (rescore)".into()));
+                over_turn += 1;
+                continue;
+            }
+            *k += 1;
+        }
+        let num = queue.iter().find(|q| q.0 == *id).map(|q| q.1).unwrap_or(0);
+        kept.push((num, v));
+    }
+    if !dry && !out.is_empty() {
+        let who = Ident { agent: Some("thinktank-capture".into()), app: Some("thinktank".into()), ..Default::default() };
+        brain.store().tx(|s| {
+            for (id, reason) in &out {
+                if let Some(it) = items::find(&s.conn, id)? {
+                    let c = items::Change { status: Some("dismissed".into()), reason: Some(reason.clone()), ..Default::default() };
+                    items::apply(&s.conn, &who, &it, &c, None)?;
+                }
+            }
+            Ok(())
+        })?;
+    }
+    Ok(json!({
+        "dry_run": dry, "to_confirm_before": queue.len(), "to_confirm_after": queue.len() - out.len(),
+        "dismissed": { "already_a_decision": as_decision, "same_as_earlier": as_dup, "over_two_per_message": over_turn },
+    }))
 }
 
 /// What a session leaves open: items it made with no owner, and its unconfirmed captures.
@@ -580,6 +834,25 @@ mod tests {
         cc(kind, json!(text), ts)
     }
 
+    /// Every turn fresh, as one scan of new lines.
+    fn evs(text: &str) -> Vec<Ev> {
+        parse_lines(text).into_iter().map(|(turn, src, _)| Ev { turn, src, fresh: true }).collect()
+    }
+
+    fn ask(question: &str, labels: &[&str]) -> String {
+        let actions: Vec<Value> = labels.iter().map(|l| json!({ "label": l })).collect();
+        cc("assistant", json!([{ "type": "tool_use", "name": "mcp__ccd_turn__wrap_up", "input": { "ask": question, "actions": actions, "recap": "Tests pass." } }]), "2026-01-02T10:00:00.000Z")
+    }
+
+    fn meta(origin: Value, text: &str) -> String {
+        json!({ "type": "user", "isMeta": true, "origin": origin, "sessionId": "s1", "cwd": "/w/demo", "timestamp": "2026-01-02T10:00:05.000Z",
+                "message": { "role": "user", "content": text } }).to_string()
+    }
+
+    fn guesses(text: &str) -> Vec<&'static str> {
+        find_all(&evs(text)).iter().map(|f| f.guess).collect()
+    }
+
     #[test]
     fn finds_approvals_rules_and_peer_decisions() {
         let lines = [
@@ -590,8 +863,8 @@ mod tests {
             txt("user", "<cross-session-message from=\"local_x\" from-name=\"release team\">\nStatus update.\nDecided: the export uses CSV with a UTF-8 BOM.\nCan you check it?\n</cross-session-message>", "2026-01-02T10:03:00.000Z"),
         ]
         .join("\n");
-        let turns = parse_lines(&lines);
-        assert_eq!(turns.iter().filter(|(_, s)| matches!(s, Src::Peer(_))).count(), 1);
+        let turns = evs(&lines);
+        assert_eq!(turns.iter().filter(|e| matches!(e.src, Src::Peer(_))).count(), 1);
         let found = find_all(&turns);
         let guesses: Vec<&str> = found.iter().map(|f| f.guess).collect();
         assert_eq!(guesses, vec!["approval", "rule", "peer"], "{found:#?}");
@@ -607,11 +880,11 @@ mod tests {
         let ask = txt("assistant", "Tests pass. Should I merge the billing branch now?", "2026-01-02T10:00:00.000Z");
         // A dictated voice line is the user's own words.
         let voice_line = [ask.clone(), txt("user", "Spoken on a voice call: yes go ahead", "2026-01-02T10:00:05.000Z")].join("\n");
-        let f = find_all(&parse_lines(&voice_line));
+        let f = find_all(&evs(&voice_line));
         assert_eq!(f.iter().map(|x| x.guess).collect::<Vec<_>>(), vec!["approval"], "{f:#?}");
         // A relayed "yes" never approves.
         let relayed = [ask.clone(), txt("user", "<cross-session-message from-name=\"ops\">yes go ahead</cross-session-message>", "2026-01-02T10:00:05.000Z")].join("\n");
-        assert!(find_all(&parse_lines(&relayed)).is_empty());
+        assert!(find_all(&evs(&relayed)).is_empty());
         // Background blocks and tool results are never a source.
         let background = [
             ask.clone(),
@@ -621,13 +894,58 @@ mod tests {
             cc("user", json!([{ "type": "text", "text": "From now on, always run the tests." }, { "type": "tool_result", "content": "x" }]), "2026-01-02T10:00:08.000Z"),
         ]
         .join("\n");
-        assert!(find_all(&parse_lines(&background)).is_empty(), "{:#?}", find_all(&parse_lines(&background)));
+        assert!(find_all(&evs(&background)).is_empty(), "{:#?}", find_all(&evs(&background)));
         // A voice call record is low confidence, never an approval.
         let record = [ask, txt("user", "<VoiceCallRecord>yes go ahead. We decided the pricing page ships on Monday.</VoiceCallRecord>", "2026-01-02T10:00:05.000Z")].join("\n");
-        let f = find_all(&parse_lines(&record));
+        let f = find_all(&evs(&record));
         assert_eq!(f.iter().map(|x| x.guess).collect::<Vec<_>>(), vec!["voice-record"], "{f:#?}");
         assert_eq!(confidence(f[0].guess), "low");
+        assert_eq!(guesses_at("high").unwrap(), vec!["approval", "decline"]);
+        assert_eq!(guesses_at("medium").unwrap(), vec!["rule", "decision", "peer"]);
+        assert!(guesses_at("sure").is_none());
         assert!(f[0].statement.contains("pricing page"));
+    }
+
+    #[test]
+    fn host_relayed_messages_and_voice_calls() {
+        // How the host records a teammate's message: a meta line with origin peer.
+        let peer = meta(json!({ "kind": "peer", "name": "release team", "from": "local_x", "body": "Status: done.\nDecided: we ship the CSV export on Monday." }), "Another Claude session sent a message: ...");
+        let f = find_all(&evs(&peer));
+        assert_eq!(f.iter().map(|x| (x.guess, x.from.as_str())).collect::<Vec<_>>(), vec![("peer", "release team")], "{f:#?}");
+        // The user speaking on a voice call: their own words, so it can approve.
+        let voice = [ask("Merge PR 6 now?", &["Merge it", "Not now"]), meta(json!({ "kind": "voice-call", "saidAt": "x" }), "Spoken on a voice call: yes go ahead")].join("\n");
+        let f = find_all(&evs(&voice));
+        assert_eq!(f.iter().map(|x| x.guess).collect::<Vec<_>>(), vec!["approval"], "{f:#?}");
+        assert_eq!(f[0].statement, "Merge PR 6 now?");
+        // Other meta lines (system notes) say nothing.
+        assert!(guesses(&meta(json!({ "kind": "other" }), "From now on, never deploy on Fridays.")).is_empty());
+    }
+
+    #[test]
+    fn asks_buttons_and_looser_yes() {
+        let q = ask("Install the hooks on this Mac?", &["Install them", "Not now"]);
+        assert_eq!(guesses(&[q.clone(), txt("user", "Install them", "2026-01-02T10:00:05.000Z")].join("\n")), vec!["approval"]);
+        assert_eq!(guesses(&[q.clone(), txt("user", "Not now", "2026-01-02T10:00:05.000Z")].join("\n")), vec!["decline"]);
+        assert_eq!(guesses(&[q.clone(), txt("user", "yes, and keep the old flag too", "2026-01-02T10:00:05.000Z")].join("\n")), vec!["approval"]);
+        assert!(guesses(&[q.clone(), txt("user", "yes but wait for CI first", "2026-01-02T10:00:05.000Z")].join("\n")).is_empty());
+        assert!(guesses(&[q, txt("user", "yes?", "2026-01-02T10:00:05.000Z")].join("\n")).is_empty());
+    }
+
+    #[test]
+    fn a_reply_finds_the_question_from_the_scan_before() {
+        let text = [ask("Turn on the daily report?", &[]), txt("user", "go ahead", "2026-01-02T10:00:05.000Z")].join("\n");
+        let mut e = evs(&text);
+        e[0].fresh = false; // the question was in the last scan
+        assert_eq!(find_all(&e).iter().map(|f| f.guess).collect::<Vec<_>>(), vec!["approval"]);
+        let mut e = evs(&text);
+        e[1].fresh = false; // the reply was already scanned
+        assert!(find_all(&e).is_empty());
+    }
+
+    #[test]
+    fn at_most_two_rules_a_message() {
+        let msg = "From now on, never deploy on Fridays. Always run the tests first. Never paste keys into chat. From now on, every release gets a changelog.";
+        assert_eq!(guesses(&txt("user", msg, "2026-01-02T10:00:05.000Z")).len(), 2);
     }
 
     #[test]
