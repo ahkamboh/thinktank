@@ -139,8 +139,12 @@ pub fn run(paths: &Paths, args: &[String]) -> i32 {
             "systemMessage": "thinktank: before this context is compacted, new decisions, approvals, asks and progress should be saved (memory_save, decision_set_status, item_update). The resume comes back after compaction."
         })),
         "stop" => stop(paths, &input),
+        "step" => {
+            step(paths, &input);
+            None
+        }
         _ => {
-            eprintln!("usage: thinktank hook session-start|prompt|pre-compact|stop  (reads the hook JSON on stdin)");
+            eprintln!("usage: thinktank hook session-start|prompt|pre-compact|stop|step  (reads the hook JSON on stdin)");
             return 0;
         }
     };
@@ -151,18 +155,100 @@ pub fn run(paths: &Paths, args: &[String]) -> i32 {
 }
 
 /// The hook entries `setup --hooks` writes into Claude Code's settings.
-pub fn hook_entries(exe: &str, with_prompt: bool) -> Vec<(&'static str, Value)> {
+pub fn hook_entries(exe: &str, with_prompt: bool, with_steps: bool) -> Vec<(&'static str, Value)> {
     let cmd = |ev: &str| json!([{ "hooks": [{ "type": "command", "command": format!("{exe} hook {ev}"), "timeout": 15 }] }]);
     let mut v = vec![("SessionStart", cmd("session-start")), ("PreCompact", cmd("pre-compact")), ("Stop", cmd("stop"))];
     if with_prompt {
         v.push(("UserPromptSubmit", cmd("prompt")));
     }
+    if with_steps {
+        v.push(("PostToolUse", json!([{ "matcher": "*", "hooks": [{ "type": "command", "command": format!("{exe} hook step"), "timeout": 5 }] }])));
+    }
     v
+}
+
+/// The step hook waits at most this long for the daemon, then gives up.
+const STEP_WAIT_MS: u64 = 50;
+
+/// A uuid-like MCP server name (a connector id) says nothing to a person.
+fn opaque(server: &str) -> bool {
+    server.len() >= 32 && server.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+}
+
+/// One safe line for what a tool call just did, and the tool: only the
+/// agent's own description or a file's name, never command text, file
+/// contents, prompts or URLs; secrets and personal details masked, 80
+/// characters at most.
+pub fn step_line(input: &Value) -> Option<(String, String)> {
+    let event = input["hook_event_name"].as_str().unwrap_or("PostToolUse");
+    let (line, tool) = if event == "UserPromptSubmit" {
+        ("Reading your message".to_string(), "prompt".to_string())
+    } else {
+        let tool = input["tool_name"].as_str()?.to_string();
+        let ti = &input["tool_input"];
+        let text = |k: &str| ti[k].as_str().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
+        let base = |k: &str| ti[k].as_str().and_then(|p| std::path::Path::new(p).file_name()).map(|b| b.to_string_lossy().into_owned());
+        let line = match tool.as_str() {
+            "Bash" => text("description").unwrap_or_else(|| "Running a command".into()),
+            "Read" => base("file_path").map(|b| format!("Reading {b}")).unwrap_or_else(|| "Reading a file".into()),
+            "Edit" | "Write" | "MultiEdit" => base("file_path").map(|b| format!("Editing {b}")).unwrap_or_else(|| "Editing a file".into()),
+            "NotebookEdit" => base("notebook_path").map(|b| format!("Editing {b}")).unwrap_or_else(|| "Editing a notebook".into()),
+            "Grep" | "Glob" => "Searching".into(),
+            "WebFetch" | "WebSearch" => "Reading the web".into(),
+            "Agent" | "Task" => text("description").unwrap_or_else(|| "Running a helper agent".into()),
+            t if t.starts_with("mcp__") => {
+                let mut parts = t.splitn(3, "__").skip(1);
+                let (server, name) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+                if opaque(server) || server.is_empty() { name.to_string() } else { format!("{server}: {name}") }
+            }
+            other => other.to_string(),
+        };
+        (line, tool)
+    };
+    let one: String = line.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let safe = crate::capture::scrub(crate::js::trim(&one));
+    Some((crate::format::clip(&safe, 80), crate::format::clip(&tool, 60)))
+}
+
+/// PostToolUse (and UserPromptSubmit): tell the running daemon what this
+/// session just did. Fire and forget: never starts a daemon, gives up after
+/// STEP_WAIT_MS, prints nothing, always exits 0.
+fn step(paths: &Paths, input: &Value) {
+    let Some((line, tool)) = step_line(input) else { return };
+    let msg = json!({
+        "op": "step",
+        "session": session_of(input),
+        "step": line,
+        "tool": tool,
+        "project": project_for(input),
+    });
+    let _ = crate::daemon::request_quick(paths, &msg, STEP_WAIT_MS);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn step_lines_are_safe() {
+        let line = |v: Value| step_line(&v).map(|x| x.0);
+        assert_eq!(line(json!({ "tool_name": "Bash", "tool_input": { "command": "rm -rf /tmp/x && curl https://u:p@host", "description": "Build the release" } })).as_deref(), Some("Build the release"));
+        assert_eq!(line(json!({ "tool_name": "Bash", "tool_input": { "command": "cat secrets.env" } })).as_deref(), Some("Running a command"));
+        assert_eq!(line(json!({ "tool_name": "Read", "tool_input": { "file_path": "/Users/x/work/app/src/main.rs" } })).as_deref(), Some("Reading main.rs"));
+        assert_eq!(line(json!({ "tool_name": "Edit", "tool_input": { "file_path": "/a/b/settings.json", "old_string": "x", "new_string": "y" } })).as_deref(), Some("Editing settings.json"));
+        assert_eq!(line(json!({ "tool_name": "Grep", "tool_input": { "pattern": "password" } })).as_deref(), Some("Searching"));
+        assert_eq!(line(json!({ "tool_name": "WebFetch", "tool_input": { "url": "https://example.com/?token=abc" } })).as_deref(), Some("Reading the web"));
+        assert_eq!(line(json!({ "tool_name": "Agent", "tool_input": { "description": "Search the repo", "prompt": "long private prompt" } })).as_deref(), Some("Search the repo"));
+        assert_eq!(line(json!({ "tool_name": "mcp__thinktank__memory_save", "tool_input": { "text": "private" } })).as_deref(), Some("thinktank: memory_save"));
+        assert_eq!(line(json!({ "tool_name": "mcp__18125431-92c4-46a4-b084-f7bdc95784b7__slack_send_message", "tool_input": {} })).as_deref(), Some("slack_send_message"));
+        assert_eq!(line(json!({ "hook_event_name": "UserPromptSubmit", "prompt": "private words" })).as_deref(), Some("Reading your message"));
+        // A description that carries a secret or an email is masked; long ones are cut.
+        let masked = line(json!({ "tool_name": "Bash", "tool_input": { "description": "Use key sk-ant-REDACTEDREDACTEDREDACTED12 for jane@example.com" } })).unwrap();
+        assert!(!masked.contains("sk-ant-") && !masked.contains("jane@"), "{masked}");
+        let long = line(json!({ "tool_name": "Bash", "tool_input": { "description": "x ".repeat(100) } })).unwrap();
+        assert!(long.chars().count() <= 80);
+        assert!(step_line(&json!({ "tool_input": {} })).is_none());
+    }
 
     #[test]
     fn fit_keeps_budget() {

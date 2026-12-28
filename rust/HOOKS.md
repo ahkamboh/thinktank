@@ -9,6 +9,7 @@ MCP instructions and rule files ask agents to use thinktank. Hooks make it autom
 | `SessionStart` (startup, resume, clear, and after compaction) | `thinktank hook session-start` | Injects the project's resume as context, within `THINKTANK_HOOK_BUDGET` tokens (default 500). It holds self-audit flags, decisions waiting to be confirmed, tasks in progress with progress and ETA, open approvals that aren't live yet, open asks, declined ideas, the live board, then the most important memories. The project is the cwd's folder name, with worktrees mapped to their repo. |
 | `PreCompact` | `thinktank hook pre-compact` | A one-line reminder, shown to the user, to save new decisions, approvals, asks and progress before compaction. The context comes back through `SessionStart` after compaction. |
 | `Stop` | `thinktank hook stop` | Auto-capture: hands the turn's transcript to the running daemon and returns (it waits at most 150 ms and never starts a daemon). The daemon reads the new lines in the background and queues decisions nobody saved (see below). If the session leaves open items with no owner or captures to confirm, the hook shows the user a short warning with the list, once per change. It never blocks and never asks the agent for another turn. |
+| `PostToolUse` (optional, `--with-steps`) | `thinktank hook step` | After every tool call, tells the running daemon what the session just did, in one line of at most 80 characters, for the live board: a command's own description, "Reading main.rs" or "Editing settings.json" (the file name only), "Searching", "Reading the web", a helper agent's description, or "server: tool". Never command text, file contents, prompts or URLs, and the line goes through the secret redactor and the capture scrubber. It never starts a daemon, gives up after 50 ms, prints nothing and exits 0, so a tool call carries on as if it weren't there. It costs about 14 ms a call (mostly starting the process). Steps stay in the daemon's memory; presence is written at most once a minute a session. |
 | `UserPromptSubmit` (optional, `--with-prompt`) | `thinktank hook prompt` | On the first prompt of a session only, it adds the project's open items, up to 250 tokens. |
 
 ## Auto-capture
@@ -41,6 +42,7 @@ Captures show in `memory_resume` under "To confirm", in `item_list {kind: captur
 ```
 thinktank setup --hooks              # adds the three hooks to ~/.claude/settings.json
 thinktank setup --hooks --with-prompt
+thinktank setup --hooks --with-steps # also the PostToolUse step hook for the live board
 thinktank setup --hooks --dry-run    # shows the result, writes nothing
 thinktank setup --remove-hooks       # takes thinktank's hooks out again
 ```

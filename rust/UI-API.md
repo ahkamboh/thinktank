@@ -15,7 +15,7 @@ The thinktank app is view only: it never writes. It talks to the daemon over the
 |---|---|---|
 | `ui.summary` | none | `working, needs, stuck, idle, done_today, planned_today, top [Task ≤3], projects [{project, live}], updated_ms` |
 | `ui.projects` | none | `projects [ProjectTile], attention [Agent ≤8]` (needs, then stuck, then stalled) |
-| `ui.room` | `project, states, limit, cursor` | `project, counts, agents [Agent], idle_count, next [Task ≤6], next_cursor` |
+| `ui.room` | `project? (every session when left out), states, limit, cursor` | `project, counts, agents [Agent], idle_count, next [Task ≤6], next_cursor` |
 | `ui.tasks` | `project?, limit, cursor` | `tasks [Task], total, next_cursor`, ordered late, then stalled, then soonest ETA |
 | `ui.timeline` | `project?, from_ms, to_ms` | `lanes [{project, items [{id, title, kind, status, start_ms, eta_ms, done_ms, progress, old_eta_ms []} or {milestone, id, title, at_ms}]}]` |
 | `ui.approvals` | `project?, area?, areas? [..], owner?, statuses? [..], per_status` | `flags {notlive, stuck, noowner, waiting {n, oldest_h}}, totals {status: n}, lanes {status: [DecisionMini]}, today {live, verified}` (with the same project, owner and area filters). `lanes` has one list per status in `statuses` (any decision status, for example `["live", "verified"]`), and defaults to suggested, approved, building and in_release. `areas` keeps items in any of those areas, for lanes and totals alike. |
@@ -27,7 +27,7 @@ The thinktank app is view only: it never writes. It talks to the daemon over the
 | `ui.report` | `day?` | `day, generated_ms, late [DecisionMini], to_confirm [Capture], to_confirm_total, done {project: n}, done_prev {project: n}`: the daily report's data (`done_prev` is the day before) |
 
 Shapes:
-- **Agent:** `{session, parent, name, app, project, kind (session, sub-agent or app), state (working, needs, stuck or idle), progress, task, started_ms, eta_ms, eta_prev_ms, eta_reason, heartbeat_ms, stalled, helpers, from_project}`
+- **Agent:** `{session, parent, name, app, project, kind (session, sub-agent or app), state (working, needs, stuck or idle), progress, task, started_ms, eta_ms, eta_prev_ms, eta_reason, heartbeat_ms, stalled, helpers, from_project, step, step_ms, tool}`. `step` is the session's latest step from the step hook (one safe line, at most 80 characters) and `step_ms` when it happened; a step in the last 2 minutes makes the session working.
 - **Task:** `{id, title, project, owner {session, name}, progress, started_ms, eta_ms, eta_prev_ms, eta_reason, last_progress_ms, late, stalled, status}`
 - **DecisionMini:** `{id, short, title, status, owner, release, project, area, age_h, status_ms, flags [...], progress, eta_ms}`. `short` is cut to 40 characters and `title` to 80 (`ui.decision` gives the whole title). `status_ms` is when the item reached its current status, so for a live item it is the time it went live. `links` are `[{kind (mockup, file, url or commit), href, label}]`, `replaces` the decisions it replaced and `replaced_by` the one that replaced it. `reason` is the first 60 characters of why (waiting, parked, declined), `sha` the commit in `release`, and `area` the owning team.
 - **Capture:** `{id, statement, quote (at most 200 characters), guess (approval, decline, rule, decision, peer or voice-record), confidence (high: the user's own yes or no to a proposal; medium: rules and decisions picked out of their words, and teammates' messages; low: voice call records), status, project, session, from, at_ms, may_replace, confirmed_as}`. Secrets, emails, phone numbers and account numbers are masked before a capture is stored.
@@ -36,7 +36,7 @@ Shapes:
 ## Push stream
 
 `{"op":"ui.subscribe","topics":["now","task","decision","audit","summary"],"id":n}` replies ok. After that the connection receives `{"push":"<type>","ts":ms,"project":p,"data":{...}}` lines:
-- `now.session` (Agent) and `now.gone` (`{session}`) under the `now` topic;
+- `now.session` (Agent), `now.gone` (`{session}`) and `now.step` (`{session, name, project, step, step_ms}`, the full session id, at most once every 2 s a session) under the `now` topic;
 - `task.update` (Task) under `task`;
 - `decision.status` (DecisionMini, plus `prev_status` when the status changed), `ask.update` (DecisionMini), `capture.new` and `capture.update` (Capture) under `decision`;
 - `audit.flag` (`{item, flag}`) under `audit`;

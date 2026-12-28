@@ -219,16 +219,34 @@ pub fn remove_json_key(text: &str, outer: &str, inner: &str) -> Result<String, S
 /// Settings text with thinktank's hooks added (or, with `remove`, taken out),
 /// keeping every other hook the user has.
 pub fn set_hooks(text: &str, exe: &str, with_prompt: bool, remove: bool) -> Result<String, String> {
+    set_hooks_with(text, exe, with_prompt, false, remove)
+}
+
+/// As set_hooks, plus the PostToolUse step hook when `with_steps`.
+pub fn set_hooks_with(text: &str, exe: &str, with_prompt: bool, with_steps: bool, remove: bool) -> Result<String, String> {
     let mut out = if text.trim().is_empty() { "{}\n".to_string() } else { text.to_string() };
     serde_json::from_str::<Value>(&out).map_err(|e| format!("config is not valid JSON: {e}"))?;
     let events: Vec<(&str, Value)> = if remove {
-        ["SessionStart", "PreCompact", "Stop", "UserPromptSubmit"].iter().map(|e| (*e, json!([]))).collect()
+        ["SessionStart", "PreCompact", "Stop", "UserPromptSubmit", "PostToolUse"].iter().map(|e| (*e, json!([]))).collect()
     } else {
-        crate::hooks::hook_entries(exe, with_prompt)
+        crate::hooks::hook_entries(exe, with_prompt, with_steps)
     };
     // The user's hook groups are never re-rendered: thinktank's group is cut
     // out or appended as bytes, so remove after add gives back the file exactly.
     for (event, ours) in &events {
+        // An event that holds only thinktank's hook keeps its place: its array
+        // is rewritten where it stands, so re-running setup changes nothing.
+        let add = ours.as_array().cloned().unwrap_or_default();
+        if !remove && !add.is_empty() {
+            if let Some(els) = hook_array(&out, event)? {
+                let all_ours = !els.is_empty()
+                    && els.iter().all(|(s, e)| serde_json::from_str::<Value>(&out[*s..*e]).map(|g| is_ours(&g)).unwrap_or(false));
+                if all_ours {
+                    out = set_json_key(&out, "hooks", event, &Value::Array(add))?;
+                    continue;
+                }
+            }
+        }
         loop {
             let Some(els) = hook_array(&out, event)? else { break };
             let mut at = None;
@@ -275,7 +293,7 @@ pub fn set_hooks(text: &str, exe: &str, with_prompt: bool, remove: bool) -> Resu
 
 fn is_ours(g: &Value) -> bool {
     let s = g.to_string();
-    [" hook session-start", " hook pre-compact", " hook stop", " hook prompt"].iter().any(|m| s.contains(m))
+    [" hook session-start", " hook pre-compact", " hook stop", " hook prompt", " hook step"].iter().any(|m| s.contains(m))
 }
 
 /// Byte ranges of the elements of the array whose `[` is at `i`.
@@ -372,6 +390,7 @@ fn backup_and_write(path: &Path, new_text: &str) -> Result<PathBuf, String> {
 fn hooks_cli(args: &[String], dry: bool) -> i32 {
     let remove = args.iter().any(|a| a == "--remove-hooks");
     let with_prompt = args.iter().any(|a| a == "--with-prompt");
+    let with_steps = args.iter().any(|a| a == "--with-steps");
     let path = args
         .iter()
         .position(|a| a == "--config")
@@ -386,7 +405,7 @@ fn hooks_cli(args: &[String], dry: bool) -> i32 {
         }
     };
     let old = std::fs::read_to_string(&path).unwrap_or_default();
-    match set_hooks(&old, &exe, with_prompt, remove) {
+    match set_hooks_with(&old, &exe, with_prompt, with_steps, remove) {
         Err(e) => {
             eprintln!("{} not changed: {e}", path.display());
             1
@@ -524,6 +543,16 @@ mod tests {
         assert_eq!(set_hooks(&added, "/bin/tt", false, true).unwrap(), pretty_src);
         let with_prompt = set_hooks(&pretty_src, "/bin/tt", true, false).unwrap();
         assert_eq!(set_hooks(&with_prompt, "/bin/tt", true, true).unwrap(), pretty_src);
+        // Adding the step hook to an installed file touches nothing else, and
+        // remove takes it out with the rest.
+        let installed = set_hooks(&pretty_src, "/bin/tt", false, false).unwrap();
+        let steps = set_hooks_with(&installed, "/bin/tt", false, true, false).unwrap();
+        let v: Value = serde_json::from_str(&steps).unwrap();
+        assert_eq!(v["hooks"]["PostToolUse"][0]["matcher"], "*");
+        assert_eq!(v["hooks"]["PostToolUse"][0]["hooks"][0]["command"], "/bin/tt hook step");
+        assert_eq!(set_hooks_with(&steps, "/bin/tt", false, true, true).unwrap(), pretty_src);
+        // Re-running setup without --with-steps leaves an installed step hook alone.
+        assert_eq!(set_hooks_with(&steps, "/bin/tt", false, false, false).unwrap(), steps);
     }
 
     #[test]

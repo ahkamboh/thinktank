@@ -460,6 +460,35 @@ fn handle(state: &State, ident: &mut Ident, msg: &Value) -> Value {
             state.last_activity.store(crate::js::now_ms(), Ordering::Relaxed);
             ok(json!({ "enabled": true, "queued": queued, "warn": warn }))
         }
+        "step" => {
+            // The step hook: what a session just did. Memory only; presence
+            // is written at most once a minute per session.
+            let Some(session) = msg["session"].as_str().filter(|s| !s.is_empty()) else { return ok(json!({})) };
+            let step = crate::format::clip(&crate::capture::scrub(msg["step"].as_str().unwrap_or("")), 80);
+            let tool = crate::format::clip(msg["tool"].as_str().unwrap_or(""), 60);
+            let project = msg["project"].as_str().map(str::to_string);
+            let now = crate::js::now_ms();
+            let touch = {
+                let mut steps = state.brain.steps.lock().unwrap_or_else(|p| p.into_inner());
+                let e = steps.entry(session.to_string()).or_default();
+                e.step = step;
+                e.tool = tool;
+                e.ms = now;
+                if project.is_some() {
+                    e.project = project.clone();
+                }
+                let due = now - e.touched > 60_000;
+                if due {
+                    e.touched = now;
+                }
+                due
+            };
+            if touch {
+                let who = Ident { session: Some(session.to_string()), agent: Some("claude-code".into()), ..Default::default() };
+                let _ = ledger::touch(&state.brain.store().conn, &who, project.as_deref());
+            }
+            ok(json!({}))
+        }
         "session_writes" => {
             // How many thinktank writes a session made since a time (Stop hook).
             let n: i64 = state

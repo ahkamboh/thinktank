@@ -124,16 +124,38 @@ fn eta_prev(store: &Store, item_id: &str) -> (Option<i64>, Option<String>) {
         .unwrap_or((None, None))
 }
 
+/// A session's latest step, from the step hook (kept in memory only).
+#[derive(Clone, Debug, Default)]
+pub struct Step {
+    pub step: String,
+    pub tool: String,
+    pub ms: i64,
+    pub project: Option<String>,
+    /// When presence was last written for it.
+    pub touched: i64,
+    /// The step time last pushed, and when.
+    pub pushed_ms: i64,
+    pub pushed_at: i64,
+}
+
+/// A step this recent means the session is working.
+const STEP_WORKING_MS: i64 = 120_000;
+
 struct Ctx {
     now: i64,
     stalled_ms: i64,
     progress_ms: i64,
     sessions: Vec<Session>,
     tasks: Vec<Item>,
+    steps: HashMap<String, Step>,
 }
 
 impl Ctx {
     fn load(store: &Store) -> Res<Self> {
+        Self::load_with(store, HashMap::new())
+    }
+
+    fn load_with(store: &Store, steps: HashMap<String, Step>) -> Res<Self> {
         let now = now_ms();
         Ok(Ctx {
             now,
@@ -141,6 +163,7 @@ impl Ctx {
             progress_ms: meta_num(&store.conn, "audit_progress_hours", 4) * 3_600_000,
             sessions: live_sessions(store, now)?,
             tasks: open_tasks(store)?,
+            steps,
         })
     }
 
@@ -154,14 +177,16 @@ impl Ctx {
 
     fn agent(&self, store: &Store, s: &Session) -> Value {
         let task = self.task_of(&s.session);
-        let stalled = self.now - s.last_seen > self.stalled_ms;
+        let step = self.steps.get(&s.session);
+        let stepping = step.is_some_and(|x| self.now - x.ms < STEP_WORKING_MS);
+        let stalled = self.now - s.last_seen.max(step.map(|x| x.ms).unwrap_or(0)) > self.stalled_ms;
         let st = s.state.as_deref();
         let state = if st == Some("needs") || task.is_some_and(|t| t.status == "needs") {
             "needs"
         } else if st == Some("blocked") || task.is_some_and(|t| t.status == "blocked" || self.stalled_task(t)) {
             "stuck"
-        } else if !stalled
-            && (task.is_some_and(|t| t.status == "working") || st == Some("working") || self.now - s.last_seen < 120_000)
+        } else if stepping
+            || (!stalled && (task.is_some_and(|t| t.status == "working") || st == Some("working") || self.now - s.last_seen < 120_000))
         {
             "working"
         } else {
@@ -200,6 +225,9 @@ impl Ctx {
             "stalled": stalled,
             "helpers": helpers,
             "from_project": from_project,
+            "step": step.map(|x| x.step.clone()),
+            "step_ms": step.map(|x| x.ms),
+            "tool": step.map(|x| x.tool.clone()),
         })
     }
 
@@ -382,7 +410,7 @@ fn cursor_arg(a: &Value) -> usize {
 
 pub fn summary(brain: &Brain) -> Res<Value> {
     let store = brain.reader();
-    let ctx = Ctx::load(&store)?;
+    let ctx = Ctx::load_with(&store, steps_of(brain))?;
     let agents: Vec<Value> = ctx.sessions.iter().map(|s| ctx.agent(&store, s)).collect();
     let count = |st: &str| agents.iter().filter(|a| a["state"] == st).count();
     let mut projects: HashMap<String, usize> = HashMap::new();
@@ -402,9 +430,13 @@ pub fn summary(brain: &Brain) -> Res<Value> {
     }))
 }
 
+fn steps_of(brain: &Brain) -> HashMap<String, Step> {
+    brain.steps.lock().map(|s| s.clone()).unwrap_or_default()
+}
+
 pub fn projects(brain: &Brain) -> Res<Value> {
     let store = brain.reader();
-    let ctx = Ctx::load(&store)?;
+    let ctx = Ctx::load_with(&store, steps_of(brain))?;
     let agents: Vec<Value> = ctx.sessions.iter().map(|s| ctx.agent(&store, s)).collect();
     let mut names: Vec<String> = ctx.sessions.iter().filter_map(|s| s.project.clone()).collect();
     names.extend(ctx.tasks.iter().filter_map(|t| t.project.clone()));
@@ -433,8 +465,9 @@ pub fn projects(brain: &Brain) -> Res<Value> {
     Ok(json!({ "projects": tiles, "attention": attention }))
 }
 
+/// One project's sessions, or every session when no project is given.
 pub fn room(brain: &Brain, a: &Value) -> Res<Value> {
-    let project = str_arg(a, "project").ok_or("project is required")?.to_string();
+    let project = str_arg(a, "project").map(str::to_string);
     let states: Vec<String> = a
         .get("states")
         .and_then(Value::as_array)
@@ -443,11 +476,11 @@ pub fn room(brain: &Brain, a: &Value) -> Res<Value> {
     let limit = limit_arg(a, 50) as usize;
     let cursor = cursor_arg(a);
     let store = brain.reader();
-    let ctx = Ctx::load(&store)?;
+    let ctx = Ctx::load_with(&store, steps_of(brain))?;
     let mine: Vec<Value> = ctx
         .sessions
         .iter()
-        .filter(|s| s.project.as_deref() == Some(project.as_str()))
+        .filter(|s| project.as_deref().is_none_or(|p| s.project.as_deref() == Some(p)))
         .map(|s| ctx.agent(&store, s))
         .collect();
     let mut counts = serde_json::Map::new();
@@ -457,7 +490,7 @@ pub fn room(brain: &Brain, a: &Value) -> Res<Value> {
     let shown: Vec<&Value> = mine.iter().filter(|a| states.iter().any(|s| a["state"] == s.as_str())).collect();
     let page: Vec<&Value> = shown.iter().skip(cursor).take(limit).copied().collect();
     let next_cursor = (cursor + page.len() < shown.len()).then(|| (cursor + page.len()).to_string());
-    let next: Vec<Value> = ctx.ordered_tasks(Some(&project)).into_iter().take(6).map(|t| ctx.task_json(&store, t)).collect();
+    let next: Vec<Value> = ctx.ordered_tasks(project.as_deref()).into_iter().take(6).map(|t| ctx.task_json(&store, t)).collect();
     Ok(json!({
         "project": project, "counts": counts, "agents": page,
         "idle_count": mine.iter().filter(|a| a["state"] == "idle").count(),
@@ -944,7 +977,7 @@ impl Bus {
 
 fn topic_of(push: &str) -> &'static str {
     match push {
-        "now.session" | "now.gone" => "now",
+        "now.session" | "now.gone" | "now.step" => "now",
         "task.update" => "task",
         "decision.status" | "ask.update" | "capture.new" | "capture.update" => "decision",
         "audit.flag" => "audit",
@@ -989,7 +1022,7 @@ pub fn run_push_loop(brain: Arc<Brain>, bus: Arc<Bus>) {
             if let Some(l) = rows.last() {
                 last_seq = l.0;
             }
-            if let Ok(ctx) = Ctx::load(&store) {
+            if let Ok(ctx) = Ctx::load_with(&store, steps_of(&brain)) {
                 let flags: HashMap<String, Vec<&'static str>> = HashMap::new();
                 let rel = if rows.iter().any(|r| r.2.starts_with("item.")) { Rel::load(&store.conn) } else { Rel::default() };
                 for (_, ts, kind, project, subject, payload) in &rows {
@@ -1014,6 +1047,24 @@ pub fn run_push_loop(brain: Arc<Brain>, bus: Arc<Bus>) {
                     } else if kind == "audit.flag" {
                         let p: Value = serde_json::from_str(payload).unwrap_or(Value::Null);
                         push(subject.clone().unwrap_or_default(), json!({ "push": "audit.flag", "ts": ts, "project": project, "data": { "item": p["item"], "flag": p["flag"] } }));
+                    }
+                }
+                // Steps: each session's newest, at most once every 2 s.
+                {
+                    let mut steps = brain.steps.lock().unwrap_or_else(|p| p.into_inner());
+                    for (session, st) in steps.iter_mut() {
+                        if st.ms > st.pushed_ms && now - st.pushed_at >= 2000 {
+                            st.pushed_ms = st.ms;
+                            st.pushed_at = now;
+                            let name = ctx
+                                .sessions
+                                .iter()
+                                .find(|s| &s.session == session)
+                                .map(|s| format!("{} {}", s.agent.as_deref().unwrap_or("agent"), short_session(&s.session)))
+                                .unwrap_or_else(|| format!("claude-code {}", short_session(session)));
+                            push(format!("step:{session}"), json!({ "push": "now.step", "ts": st.ms, "project": st.project,
+                                "data": { "session": session, "name": name, "project": st.project, "step": st.step, "step_ms": st.ms } }));
+                        }
                     }
                 }
                 // Board changes: sessions seen since the last tick, and ones that left.
