@@ -196,6 +196,16 @@ pub fn step_line(input: &Value) -> Option<(String, String)> {
             "Grep" | "Glob" => "Searching".into(),
             "WebFetch" | "WebSearch" => "Reading the web".into(),
             "Agent" | "Task" => text("description").unwrap_or_else(|| "Running a helper agent".into()),
+            "SendMessage" => "Messaging another session".into(),
+            "ToolSearch" => "Loading tools".into(),
+            "Skill" => "Using a skill".into(),
+            "TodoWrite" | "mcp__ccd_turn__update_plan" => "Updating its task list".into(),
+            "mcp__ccd_turn__wrap_up" => "Wrapping up".into(),
+            t if t.starts_with("mcp__ccd_") => "Managing sessions".into(),
+            t if t.starts_with("mcp__thinktank__") => {
+                let reads = ["memory_search", "memory_resume", "memory_recent", "memory_stats", "decision_list", "item_list", "brain_now"];
+                if reads.iter().any(|r| t.ends_with(r)) { "Reading thinktank".into() } else { "Saving to thinktank".into() }
+            }
             t if t.starts_with("mcp__") => {
                 let mut parts = t.splitn(3, "__").skip(1);
                 let (server, name) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
@@ -239,7 +249,15 @@ mod tests {
         assert_eq!(line(json!({ "tool_name": "Grep", "tool_input": { "pattern": "password" } })).as_deref(), Some("Searching"));
         assert_eq!(line(json!({ "tool_name": "WebFetch", "tool_input": { "url": "https://example.com/?token=abc" } })).as_deref(), Some("Reading the web"));
         assert_eq!(line(json!({ "tool_name": "Agent", "tool_input": { "description": "Search the repo", "prompt": "long private prompt" } })).as_deref(), Some("Search the repo"));
-        assert_eq!(line(json!({ "tool_name": "mcp__thinktank__memory_save", "tool_input": { "text": "private" } })).as_deref(), Some("thinktank: memory_save"));
+        assert_eq!(line(json!({ "tool_name": "mcp__thinktank__memory_save", "tool_input": { "text": "private" } })).as_deref(), Some("Saving to thinktank"));
+        assert_eq!(line(json!({ "tool_name": "mcp__thinktank__memory_search", "tool_input": { "query": "private" } })).as_deref(), Some("Reading thinktank"));
+        assert_eq!(line(json!({ "tool_name": "SendMessage", "tool_input": { "message": "private" } })).as_deref(), Some("Messaging another session"));
+        assert_eq!(line(json!({ "tool_name": "mcp__ccd_turn__update_plan", "tool_input": {} })).as_deref(), Some("Updating its task list"));
+        assert_eq!(line(json!({ "tool_name": "mcp__ccd_turn__wrap_up", "tool_input": { "recap": "private" } })).as_deref(), Some("Wrapping up"));
+        assert_eq!(line(json!({ "tool_name": "mcp__ccd_session__start_session", "tool_input": {} })).as_deref(), Some("Managing sessions"));
+        assert_eq!(line(json!({ "tool_name": "ToolSearch", "tool_input": {} })).as_deref(), Some("Loading tools"));
+        assert_eq!(line(json!({ "tool_name": "Skill", "tool_input": {} })).as_deref(), Some("Using a skill"));
+        assert_eq!(line(json!({ "tool_name": "mcp__claude-artifacts__publish_version", "tool_input": {} })).as_deref(), Some("claude-artifacts: publish_version"));
         assert_eq!(line(json!({ "tool_name": "mcp__18125431-92c4-46a4-b084-f7bdc95784b7__slack_send_message", "tool_input": {} })).as_deref(), Some("slack_send_message"));
         assert_eq!(line(json!({ "hook_event_name": "UserPromptSubmit", "prompt": "private words" })).as_deref(), Some("Reading your message"));
         // A description that carries a secret or an email is masked; long ones are cut.
