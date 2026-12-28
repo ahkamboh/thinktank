@@ -80,6 +80,8 @@ pub struct Brain {
     pub forced: Option<Space>,
     /// The vector index and row cache the read connections share (daemon only).
     accel: Option<Arc<crate::vindex::Accel>>,
+    /// Each session's latest step from the step hook (memory only).
+    pub steps: Mutex<HashMap<String, crate::ui::Step>>,
 }
 
 impl Brain {
@@ -95,6 +97,7 @@ impl Brain {
         }
         Self {
             accel,
+            steps: Mutex::new(HashMap::new()),
             store: Mutex::new(store),
             readers: readers.into_iter().map(Mutex::new).collect(),
             next_reader: std::sync::atomic::AtomicUsize::new(0),
