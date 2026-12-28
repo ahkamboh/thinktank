@@ -177,7 +177,7 @@ fn pats() -> &'static Pats {
 
 /// The assistant's proposal in its last message: the last sentence that
 /// proposes or asks for a go-ahead.
-fn proposal_of(text: &str) -> Option<String> {
+pub fn proposal_of(text: &str) -> Option<String> {
     let p = pats();
     let tail: Vec<String> = text
         .lines()
